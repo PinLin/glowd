@@ -1,0 +1,562 @@
+#!/usr/bin/python3
+# glowd：文字模式下接手亮度鍵、閒置變暗／關螢幕、光感自動亮度。只用標準函式庫。
+import argparse, glob, json, math, os, re, select, signal, struct, subprocess, sys, time, traceback
+
+EV_KEY, EV_REL, EV_ABS = 1, 2, 3
+KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP = 224, 225
+KEY_KBDILLUMDOWN, KEY_KBDILLUMUP = 229, 230
+EVENT = struct.Struct("llHHi")  # struct input_event（64 位元）
+EX_CONFIG = 78  # 設定錯誤；unit 設了 RestartPreventExitStatus，不會無限重啟
+
+DEFAULTS = {
+    "DIM_AFTER": "120", "DIM_PERCENT": "30", "OFF_AFTER": "300", "LID_CLOSED_OFF": "1",
+    "AUTO_BRIGHTNESS": "1", "ALS_LUX_LOW": "5", "ALS_LUX_HIGH": "1000",
+    "BRIGHTNESS_LOW": "10", "BRIGHTNESS_HIGH": "100", "MIN_BRIGHTNESS": "3", "KEY_STEP": "6",
+    "DM": "gdm", "BACKLIGHT": "auto", "ALS": "auto", "LID": "auto", "PANEL": "auto",
+    "TTY": "/dev/tty1", "INPUTS": "auto", "FALLBACK_BLANK": "300",
+    "KBD_BACKLIGHT": "auto", "KBD_FOLLOW_SCREEN": "1", "KBD_STEP": "10",
+    "STATE_FILE": "/run/glowd/state.json", "SAVE_FILE": "/var/lib/glowd/user.json",
+}
+NUMERIC = ["DIM_AFTER", "DIM_PERCENT", "OFF_AFTER", "ALS_LUX_LOW", "ALS_LUX_HIGH", "BRIGHTNESS_LOW",
+           "BRIGHTNESS_HIGH", "MIN_BRIGHTNESS", "KEY_STEP", "FALLBACK_BLANK", "KBD_STEP"]
+
+_last_log = {}
+
+
+def log(msg, every=0):
+    """every > 0 時，同一則訊息在 every 秒內只記一次，避免重試洗版。"""
+    now = time.monotonic()
+    if every and now - _last_log.get(msg, -every) < every:
+        return
+    _last_log[msg] = now
+    print(msg, flush=True)
+
+
+def now():
+    # 含睡眠時間的時鐘，睡眠喚醒後閒置計時才正確
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def first(patterns):
+    for p in patterns:
+        hits = sorted(glob.glob(p))
+        if hits:
+            return hits[0]
+    return None
+
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    cfg[k.strip()] = v.strip().strip('"')
+    except FileNotFoundError:
+        pass
+    errors = []
+    for k in NUMERIC:
+        try:
+            if float(cfg[k]) < 0:
+                errors.append(f"{k} 不可為負數")
+        except ValueError:
+            errors.append(f"{k}={cfg[k]} 不是數字")
+    if not errors and float(cfg["ALS_LUX_HIGH"]) <= float(cfg["ALS_LUX_LOW"]):
+        errors.append("ALS_LUX_HIGH 必須大於 ALS_LUX_LOW")
+    if errors:
+        print(f"{path} 設定錯誤：" + "；".join(errors), file=sys.stderr, flush=True)
+        sys.exit(EX_CONFIG)
+    return cfg
+
+
+def scan_inputs():
+    """鍵盤、滑鼠、觸控板，以及任何帶亮度鍵的裝置；排除電源鍵、上蓋開關、音效插孔這類裝置。"""
+    devs = []
+    try:
+        text = read("/proc/bus/input/devices")
+    except OSError:
+        return devs
+    for block in text.split("\n\n"):
+        handlers = re.search(r"H: Handlers=(.*)", block)
+        ev = handlers and re.search(r"\bevent\d+\b", handlers.group(1))
+        if not ev:
+            continue
+        keys = re.search(r"B: KEY=(.*)", block)
+        bits = 0
+        if keys:
+            for i, word in enumerate(reversed(keys.group(1).split())):
+                bits |= int(word, 16) << (64 * i)
+        has_brightness = bool(bits >> KEY_BRIGHTNESSUP & 1 or bits >> KEY_BRIGHTNESSDOWN & 1)
+        if "mouse" in handlers.group(1) or has_brightness or bin(bits).count("1") >= 8:
+            devs.append("/dev/input/" + ev.group(0))
+    return devs
+
+
+class Daemon:
+    def __init__(self, cfg, dry_run=False):
+        num = lambda k: float(cfg[k])
+        self.cfg, self.dry = cfg, dry_run
+        self.dim_after, self.dim_pct, self.off_after = num("DIM_AFTER"), num("DIM_PERCENT"), num("OFF_AFTER")
+        self.lid_off = cfg["LID_CLOSED_OFF"] == "1"
+        self.lux_lo, self.lux_hi = num("ALS_LUX_LOW"), num("ALS_LUX_HIGH")
+        self.b_lo, self.b_hi, self.b_min = num("BRIGHTNESS_LOW"), num("BRIGHTNESS_HIGH"), num("MIN_BRIGHTNESS")
+        self.step, self.dm, self.tty = num("KEY_STEP"), cfg["DM"], cfg["TTY"]
+
+        auto = lambda k, pats: first(pats) if cfg[k] == "auto" else (None if cfg[k] == "none" else cfg[k])
+        self.bl = auto("BACKLIGHT", ["/sys/class/backlight/gmux_backlight",
+                                     "/sys/class/backlight/intel_backlight", "/sys/class/backlight/*"])
+        self.als = auto("ALS", ["/sys/bus/iio/devices/iio:device*/in_illuminance_input",
+                                "/sys/bus/iio/devices/iio:device*/in_illuminance_raw",
+                                "/sys/devices/platform/applesmc.768/light"])
+        self.lid = auto("LID", ["/proc/acpi/button/lid/*/state"])
+        self.panel = auto("PANEL", ["/sys/class/drm/card*-eDP-*/dpms", "/sys/class/drm/card*-LVDS-*/dpms"])
+        self.kbd = auto("KBD_BACKLIGHT", ["/sys/class/leds/*kbd_backlight"])
+        self.kbd_follow, self.kbd_step, self.kbd_saved = cfg["KBD_FOLLOW_SCREEN"] == "1", num("KBD_STEP"), None
+        try:
+            self.kbd_max = int(read(self.kbd + "/max_brightness")) if self.kbd else 0
+        except (OSError, ValueError):
+            self.kbd = None
+        self.fixed_inputs = None if cfg["INPUTS"] == "auto" else cfg["INPUTS"].split(",")
+        self.auto = cfg["AUTO_BRIGHTNESS"] == "1" and self.als is not None
+        if not self.bl:
+            print("找不到背光裝置（/sys/class/backlight 是空的）", file=sys.stderr)
+            sys.exit(EX_CONFIG)
+        self.max = int(read(self.bl + "/max_brightness"))
+
+        self.fds, self.paths, self.failed = {}, {}, set()
+        self.state, self.paused, self.gui, self.applied = "on", False, False, None
+        self.lux_ema = self.lux = self.lux_prev = None
+        self.lid_was_closed = self.lid_closed()
+        t = now()
+        self.last_activity = self.t_try = self.t_panel = t
+        self.t_scan = self.t_gui = self.t_als = self.t_state = self.t_tick = self.t_enforce = 0.0
+        self.sleep_offset = t - time.monotonic()
+        self.last_key = {}
+
+        saved = {}
+        try:
+            saved = json.loads(read(cfg["SAVE_FILE"]))
+        except (OSError, ValueError):
+            pass
+        if not isinstance(saved, dict):
+            saved = {}
+        try:
+            self.offset = float(saved.get("offset", 0))
+            self.manual = float(saved.get("manual", self.read_pct()))
+        except (TypeError, ValueError):
+            self.offset, self.manual = 0.0, self.read_pct()
+
+    def read_pct(self):
+        try:
+            return int(read(self.bl + "/brightness")) * 100 / self.max
+        except (OSError, ValueError, ZeroDivisionError):
+            return 50.0
+
+    def lid_closed(self):
+        try:
+            return bool(self.lid) and "closed" in read(self.lid)
+        except OSError:
+            return False
+
+    def panel_on(self):
+        try:
+            return bool(self.panel) and read(self.panel) == "On"
+        except OSError:
+            return False
+
+    def read_kbd(self):
+        try:
+            return int(read(self.kbd + "/brightness")) * 100 / self.kbd_max
+        except (OSError, ValueError, ZeroDivisionError, TypeError):
+            return None
+
+    def read_lux(self):
+        try:
+            m = re.match(r"\(?\s*(-?\d+(?:\.\d+)?)", read(self.als))
+        except OSError:
+            return None
+        return max(0.0, float(m.group(1))) if m else None
+
+    def gui_active(self):
+        if not self.dm:
+            return False
+        try:
+            return subprocess.run(["systemctl", "is-active", "--quiet", self.dm], timeout=3).returncode == 0
+        except (subprocess.TimeoutExpired, OSError) as e:
+            log(f"查詢 {self.dm} 狀態失敗，沿用上次結果：{e}", every=60)
+            return self.gui
+
+    def curve(self, lux):
+        lo, hi = math.log10(self.lux_lo + 1), math.log10(self.lux_hi + 1)
+        f = min(1.0, max(0.0, (math.log10(lux + 1) - lo) / (hi - lo)))
+        return self.b_lo + f * (self.b_hi - self.b_lo)
+
+    def target(self):
+        t = self.curve(self.lux) + self.offset if self.auto and self.lux is not None else self.manual
+        return min(100.0, max(self.b_min, t))
+
+    def desired_state(self):
+        if self.lid_off and self.lid_closed():
+            return "off"
+        idle = now() - self.last_activity
+        if self.off_after > 0 and idle >= self.off_after:
+            return "off"
+        if self.dim_after > 0 and idle >= self.dim_after:
+            return "dim"
+        return "on"
+
+    def console(self, *args):
+        """setterm 的 blank 系列走 TIOCLINUX ioctl，作用在 stdin，所以 stdin 與 stdout 都要是主控台。
+        ioctl 失敗時 setterm 仍回 0，只能看 stderr 判斷。回傳是否成功。"""
+        if self.dry:
+            log("dry-run: setterm " + " ".join(args))
+            if self.panel and args[:2] in (("--blank", "force"), ("--blank", "poke")):
+                write(self.panel, "Off" if args[1] == "force" else "On")  # 測試用的假面板跟著變
+            return True
+        try:
+            # O_NOCTTY：避免 daemon 把 tty1 收成控制終端，之後被 vhangup 的 SIGHUP 殺掉
+            fd = os.open(self.tty, os.O_RDWR | os.O_NOCTTY)
+            try:
+                p = subprocess.run(["setterm", "--term", "linux", *args], stdin=fd, stdout=fd,
+                                   stderr=subprocess.PIPE, timeout=5)
+            finally:
+                os.close(fd)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log(f"setterm {' '.join(args)} 失敗：{e}", every=60)
+            return False
+        err = p.stderr.decode(errors="replace").strip()
+        if p.returncode != 0 or err:
+            log(f"setterm {' '.join(args)} 失敗：{err or p.returncode}", every=60)
+            return False
+        return True
+
+    def set_brightness(self, pct, fade=True):
+        raw = max(0, min(self.max, round(pct * self.max / 100)))
+        try:
+            cur = int(read(self.bl + "/brightness"))
+        except (OSError, ValueError):
+            cur = raw
+        steps = 8 if fade and abs(raw - cur) > 1 else 1
+        try:
+            for i in range(1, steps + 1):
+                write(self.bl + "/brightness", round(cur + (raw - cur) * i / steps))
+                if i < steps:
+                    time.sleep(0.03)
+        except OSError as e:
+            log(f"寫入背光失敗：{e}", every=60)
+            return
+        self.applied = pct
+
+    def set_kbd(self, pct):
+        if not self.kbd:
+            return
+        try:
+            write(self.kbd + "/brightness", max(0, min(self.kbd_max, round(pct * self.kbd_max / 100))))
+        except OSError as e:
+            log(f"寫入鍵盤背光失敗：{e}", every=60)
+
+    def kbd_off(self):
+        if self.kbd and self.kbd_follow:
+            self.kbd_saved = self.read_kbd()
+            self.set_kbd(0)
+
+    def kbd_restore(self):
+        # 只在鍵盤背光仍是我們關掉的狀態時才恢復；期間有人手動調過就尊重手動值
+        if self.kbd and self.kbd_follow and self.kbd_saved and not self.read_kbd():
+            self.set_kbd(self.kbd_saved)
+        self.kbd_saved = None
+
+    def apply(self, fade=True):
+        if self.paused:
+            return
+        want = self.desired_state()
+        if want == "off":
+            if self.state != "off":
+                if not self.console("--blank", "force"):
+                    return  # 沒關成功就不改狀態，下一輪再試
+                self.kbd_off()
+        else:
+            if self.state == "off":
+                self.console("--blank", "poke")
+                self.kbd_restore()
+                self.applied = None
+            pct = self.target() if want == "on" else max(self.b_min, self.target() * self.dim_pct / 100)
+            if self.applied is None or abs(pct - self.applied) >= 0.5:
+                self.set_brightness(pct, fade)
+        if want != self.state:
+            log(f"{self.state} → {want}（亮度 {self.target():.0f}%）")
+            self.state = want
+
+    def save_user(self):
+        path = self.cfg["SAVE_FILE"]
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write(path, json.dumps({"offset": round(self.offset, 1), "manual": round(self.manual, 1)}))
+        except OSError as e:
+            log(f"無法儲存亮度偏好：{e}", every=60)
+
+    def write_state(self):
+        path = self.cfg["STATE_FILE"]
+        st = {"state": "paused" if self.paused else self.state, "lid_closed": self.lid_closed(),
+              "auto": self.auto, "lux": None if self.lux_ema is None else round(self.lux_ema, 1),
+              "target": round(self.target(), 1), "applied": None if self.applied is None else round(self.applied, 1),
+              "offset": round(self.offset, 1), "manual": round(self.manual, 1),
+              "idle": round(now() - self.last_activity), "backlight": self.bl, "als": self.als,
+              "kbd": None if not self.kbd else round(self.read_kbd() or 0), "inputs": sorted(self.fds)}
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write(path + ".tmp", json.dumps(st, ensure_ascii=False))
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
+
+    def on_activity(self):
+        t = now()
+        self.last_activity = t
+        if self.paused:
+            return
+        if self.state != "on":
+            if t - self.t_try >= 0.2:
+                self.t_try = t
+                self.apply()
+        elif t - self.t_panel >= 1:
+            self.t_panel = t
+            if not self.lid_closed() and self.panel and not self.panel_on():
+                # 面板被別人關掉（例如 glow screen off），一樣用按鍵叫醒
+                log("面板處於關閉狀態，重新點亮")
+                self.console("--blank", "poke")
+                self.applied = None
+                self.apply(fade=False)
+
+    def on_brightness_key(self, code, path):
+        t = now()
+        last = self.last_key.get(code)
+        # 同一次按鍵可能同時從鍵盤與 ACPI Video Bus 送來，只算一次
+        if last and last[1] != path and t - last[0] < 0.15:
+            return
+        self.last_key[code] = (t, path)
+        self.last_activity = t
+        if self.paused:
+            return
+        if self.state == "on":
+            cur = self.target()
+            new = min(100.0, max(self.b_min, cur + (self.step if code == KEY_BRIGHTNESSUP else -self.step)))
+            if self.auto and self.lux is not None:
+                self.offset = new - self.curve(self.lux)
+            else:
+                self.manual = new
+            self.save_user()
+            log(f"亮度鍵 → {new:.0f}%")
+        self.apply(fade=False)
+
+    def on_kbd_key(self, code):
+        self.last_activity = now()
+        if self.paused or not self.kbd:
+            return
+        if self.state == "on":
+            cur = round(self.read_kbd() or 0)  # 先取整，避免 0–255 與百分比來回換算累積誤差
+            new = min(100.0, max(0.0, cur + (self.kbd_step if code == KEY_KBDILLUMUP else -self.kbd_step)))
+            self.set_kbd(new)
+            log(f"鍵盤背光 → {new:.0f}%")
+        self.apply(fade=False)
+
+    def read_events(self, fd):
+        path = self.paths.get(fd)
+        try:
+            data = os.read(fd, EVENT.size * 64)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
+        if not data:
+            self.close(path)
+            return
+        for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+            _, _, typ, code, value = EVENT.unpack_from(data, i)
+            if typ == EV_KEY and code in (KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP) and value in (1, 2):
+                self.on_brightness_key(code, path)
+            elif typ == EV_KEY and code in (KEY_KBDILLUMDOWN, KEY_KBDILLUMUP) and value in (1, 2):
+                self.on_kbd_key(code)
+            elif typ in (EV_KEY, EV_REL, EV_ABS):
+                self.on_activity()
+
+    def rescan(self):
+        paths = self.fixed_inputs or scan_inputs()
+        for p in paths:
+            if p in self.fds:
+                continue
+            try:
+                fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError as e:
+                if p not in self.failed:
+                    log(f"無法開啟 {p}：{e}")
+                    self.failed.add(p)
+                continue
+            self.fds[p], self.paths[fd] = fd, p
+            self.failed.discard(p)
+            log(f"監聽 {p}")
+        for p in list(self.fds):
+            if p not in paths:
+                self.close(p)
+
+    def close(self, path):
+        fd = self.fds.pop(path, None)
+        if fd is not None:
+            self.paths.pop(fd, None)
+            os.close(fd)
+            log(f"停止監聽 {path}")
+
+    def update_gui(self):
+        self.gui = active = self.gui_active()
+        if active and not self.paused:
+            log(f"{self.dm} 執行中，暫停接手（交給 GNOME）")
+            if self.state == "off":
+                self.console("--blank", "poke")
+                self.kbd_restore()
+            if self.state != "on":
+                self.set_brightness(self.target(), fade=False)
+            self.paused, self.state = True, "on"
+        elif not active and self.paused:
+            log(f"{self.dm} 已停止，恢復接手")
+            self.paused, self.applied = False, None
+            self.last_activity = now()
+            self.apply(fade=False)
+
+    def update_als(self):
+        if not self.als or self.paused or self.lid_closed():
+            self.lux_ema = self.lux_prev = None  # 闔蓋期間環境可能變很多，開蓋後重新取樣
+            return
+        lux = self.read_lux()
+        if lux is None:
+            return
+        # 連續兩次讀值幾乎相同＝光線已穩定，直接對齊；還在變動時在對數空間平滑
+        stable = self.lux_prev is not None and abs(self.curve(lux) - self.curve(self.lux_prev)) < 0.5
+        self.lux_prev = lux
+        if self.lux_ema is None or stable:
+            self.lux_ema = lux
+        else:
+            self.lux_ema = 10 ** ((math.log10(self.lux_ema + 1) + math.log10(lux + 1)) / 2) - 1
+        # 遲滯：變動中差不到 3% 不動，避免亮度跟著雜訊抖；穩定後差 1% 以上就補到位
+        diff = 99 if self.lux is None else abs(self.curve(self.lux_ema) - self.curve(self.lux))
+        if diff >= 3 or (stable and diff >= 1):
+            self.lux = self.lux_ema
+
+    def check_external(self, t):
+        """處理別人動過面板或系統剛睡醒的情況，讓 daemon 的狀態跟實際一致。"""
+        offset = t - time.monotonic()
+        if offset - self.sleep_offset > 2:
+            # 剛從睡眠喚醒：kernel 會自己點亮主控台，視同有人在用，並強制重新套用
+            log("偵測到睡眠喚醒")
+            self.sleep_offset = offset
+            self.last_activity, self.state, self.applied = t, "on", None
+            return
+        self.sleep_offset = offset
+        if self.paused or self.state != "off" or not self.panel or t - self.t_enforce < 2:
+            return
+        self.t_enforce = t
+        if self.panel_on():
+            if self.lid_off and self.lid_closed():
+                log("闔蓋中面板被點亮，重新關閉", every=60)
+                self.console("--blank", "force")
+            else:
+                # 別人點亮了面板（例如 glow screen on），視同有人在用
+                log("面板被外部點亮，視同使用中")
+                self.last_activity, self.applied = t, None
+
+    def tick(self):
+        t = now()
+        self.check_external(t)
+        if t - self.t_scan >= 5:
+            self.t_scan = t
+            self.rescan()
+        if t - self.t_gui >= 5:
+            self.t_gui = t
+            self.update_gui()
+        if t - self.t_als >= 2:
+            self.t_als = t
+            self.update_als()
+        closed = self.lid_closed()
+        if self.lid_was_closed and not closed:
+            self.last_activity = t  # 開蓋視同有人在用
+        self.lid_was_closed = closed
+        self.apply()
+        if t - self.t_state >= 1:
+            self.t_state = t
+            self.write_state()
+
+    def run(self):
+        def stop(signum, frame):
+            raise SystemExit(0)
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, stop)
+        log(f"啟動：背光 {self.bl}、光感 {self.als or '無'}、上蓋 {self.lid or '無'}、自動亮度 {'開' if self.auto else '關'}")
+        self.console("--blank", "0")  # 關掉 kernel 自己的熄屏計時，避免兩邊打架
+        try:
+            while True:
+                try:
+                    if now() - self.t_tick >= 0.5:
+                        self.t_tick = now()
+                        self.tick()
+                    ready, _, _ = select.select(list(self.paths), [], [], 1.0)
+                    for fd in ready:
+                        self.read_events(fd)
+                except Exception:
+                    # 單一錯誤不該讓整個 daemon 掛掉、被 systemd 無限重啟
+                    log("未預期的錯誤：\n" + traceback.format_exc(), every=60)
+                    time.sleep(1)
+        finally:
+            self.cleanup()
+
+    def cleanup(self):
+        log("結束：點亮螢幕並還原 kernel 熄屏計時")
+        if not self.paused:
+            self.console("--blank", "poke")  # 不管狀態一律點亮，避免收在剛關掉的瞬間而留下黑屏
+            if self.state == "off":
+                self.kbd_restore()
+            self.set_brightness(self.target(), fade=False)
+        self.console("--blank", str(min(60, math.ceil(float(self.cfg["FALLBACK_BLANK"]) / 60))))
+        self.save_user()
+        try:
+            os.remove(self.cfg["STATE_FILE"])
+        except OSError:
+            pass
+
+
+def probe(cfg):
+    d = Daemon(cfg, dry_run=True)
+    print(f"背光：{d.bl}（{d.read_pct():.0f}%，max {d.max}）")
+    print(f"光感：{d.als or '無'}" + (f"（目前 {d.read_lux()}）" if d.als else ""))
+    print(f"上蓋：{d.lid or '無'}（{'闔上' if d.lid_closed() else '打開'}）")
+    print(f"鍵盤背光：{d.kbd or '無'}" + (f"（目前 {d.read_kbd():.0f}%）" if d.kbd else ""))
+    print(f"面板：{d.panel or '無'}（{'On' if d.panel_on() else 'Off'}）")
+    for p in d.fixed_inputs or scan_inputs():
+        print(f"輸入：{p}（{'可讀' if os.access(p, os.R_OK) else '無權限'}）")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="文字模式螢幕亮度與熄屏 daemon")
+    ap.add_argument("-c", "--config", default="/etc/glowd.conf")
+    ap.add_argument("--dry-run", action="store_true", help="不呼叫 setterm，只記錄（測試用）")
+    ap.add_argument("--probe", action="store_true", help="列出偵測到的硬體後結束")
+    args = ap.parse_args()
+    cfg = load_config(args.config)
+    if args.probe:
+        probe(cfg)
+        return
+    Daemon(cfg, args.dry_run).run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,165 @@
+#!/bin/bash
+# 老 MacBook 跑 Debian 當文字模式伺服器時，手動控制螢幕、GNOME 與睡眠的小工具。自動的部分由 glowd 負責。
+set -euo pipefail
+
+TTY=/dev/tty1
+EDP=$(compgen -G '/sys/class/drm/card*-eDP-1' | head -1 || true)
+BL=$(compgen -G '/sys/class/backlight/*' | head -1 || true)
+KBD=$(compgen -G '/sys/class/leds/*kbd_backlight' | head -1 || true)
+DM=gdm
+
+usage() {
+  cat <<USAGE
+用法：glow <指令> [參數]
+
+  screen off|on|status      立刻熄屏／點亮／看面板狀態（glowd 執行中時任何按鍵都能叫醒）
+  blank <秒>                glowd 沒在跑時，主控台閒置多久自動熄屏（0 = 永不，上限 3600），
+                            無條件進位到分鐘，本次開機有效
+  kbd on|off|<0-100>|status 開關鍵盤背光或設成指定百分比（on = 50%）
+  gui on|off|status         啟動／停止 GNOME（$DM），不改變開機預設
+  suspend                   立刻睡眠（S3）；只能開蓋或鍵盤喚醒，ssh 會斷
+  nap <分鐘>                睡眠並在指定分鐘後自動醒來（rtcwake）
+  status                    一次列出面板、glowd、GNOME、上蓋、溫度、風扇
+
+閒置變暗／關螢幕、亮度鍵、光感自動亮度由 glowd 負責，設定在 /etc/glowd.conf。
+
+status、screen status、kbd status、gui status 不需要 root，其餘請用 sudo。
+USAGE
+}
+
+need_root() {
+  [ "$(id -u)" -eq 0 ] || { echo "需要 root，請用 sudo 執行。" >&2; exit 1; }
+}
+
+# setterm 的 --blank force/poke 走 TIOCLINUX ioctl，作用對象是 stdin，所以 stdin 與 stdout 都要接到主控台。
+setterm_tty() {
+  setterm --term linux "$@" <"$TTY" >"$TTY"
+}
+
+panel_status() {
+  local dpms="n/a" bl="n/a"
+  [ -n "$EDP" ] && dpms=$(cat "$EDP/dpms")
+  [ -n "$BL" ] && bl="$(cat "$BL/brightness")/$(cat "$BL/max_brightness")"
+  echo "面板 DPMS：$dpms　背光：$bl　自動熄屏：$(cat /sys/module/kernel/parameters/consoleblank) 秒"
+}
+
+cmd_screen() {
+  case "${1:-}" in
+    off)    need_root; setterm_tty --blank force; sleep 1; panel_status ;;
+    on)     need_root; setterm_tty --blank poke;  sleep 1; panel_status ;;
+    status) panel_status ;;
+    *)      usage; exit 1 ;;
+  esac
+}
+
+cmd_blank() {
+  need_root
+  if systemctl is-active --quiet glowd 2>/dev/null; then
+    echo "glowd 執行中，熄屏時間由它控制：編輯 /etc/glowd.conf 的 OFF_AFTER，再 sudo systemctl restart glowd" >&2
+    exit 1
+  fi
+  local sec="${1:-}"
+  [[ "$sec" =~ ^[0-9]+$ ]] || { echo "請給秒數，例如 glow blank 300" >&2; exit 1; }
+  # setterm --blank 的單位是分鐘（0–60），秒數無條件進位；超過 60 分鐘以 60 計
+  local min=$(( (10#$sec + 59) / 60 ))
+  (( min <= 60 )) || min=60
+  setterm_tty --blank "$min"
+  echo "自動熄屏已設為 $(cat /sys/module/kernel/parameters/consoleblank) 秒（本次開機有效）"
+}
+
+kbd_status() {
+  if [ -n "$KBD" ]; then
+    local max; max=$(cat "$KBD/max_brightness")
+    echo "鍵盤背光：$(( ($(cat "$KBD/brightness") * 100 + max / 2) / max ))%"
+  else
+    echo "鍵盤背光：n/a"
+  fi
+}
+
+cmd_kbd() {
+  local arg="${1:-status}" pct
+  [ "$arg" = status ] && { kbd_status; return; }
+  [ -n "$KBD" ] || { echo "找不到鍵盤背光（/sys/class/leds/*kbd_backlight）" >&2; exit 1; }
+  case "$arg" in
+    off) pct=0 ;;
+    on)  pct=50 ;;
+    *)   [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg <= 100 )) || { usage; exit 1; }
+         pct=$(( 10#$arg )) ;;
+  esac
+  need_root
+  echo $(( (pct * $(cat "$KBD/max_brightness") + 50) / 100 )) > "$KBD/brightness"
+  kbd_status
+}
+
+cmd_gui() {
+  case "${1:-}" in
+    on)     need_root; systemctl start "$DM"; echo "$DM：$(systemctl is-active "$DM" || true)" ;;
+    off)    need_root; systemctl stop "$DM"; chvt 1 2>/dev/null || true; echo "$DM 已停止"; panel_status ;;
+    status) systemctl is-active "$DM" || true ;;
+    *)      usage; exit 1 ;;
+  esac
+}
+
+cmd_suspend() {
+  need_root
+  echo "即將睡眠，ssh 會斷線；喚醒方式：開蓋或按鍵盤。" >&2
+  sleep 2
+  systemctl suspend
+}
+
+cmd_nap() {
+  need_root
+  local min="${1:-}"
+  [[ "$min" =~ ^[0-9]+$ ]] && (( 10#$min > 0 )) || { echo "請給分鐘數，例如 glow nap 30" >&2; exit 1; }
+  echo "睡眠 $min 分鐘後自動醒來（也可提前開蓋喚醒）；ssh 會斷線。" >&2
+  sleep 2
+  rtcwake -m mem -s $(( 10#$min * 60 ))
+}
+
+daemon_status() {
+  local st=/run/glowd/state.json
+  if systemctl is-active --quiet glowd 2>/dev/null && [ -r "$st" ]; then
+    python3 - "$st" <<'PY' || echo "glowd：狀態檔無法解析"
+import json, sys
+s = json.load(open(sys.argv[1]))
+names = {"on": "亮", "dim": "變暗", "off": "關閉", "paused": "暫停（GNOME 接手）"}
+lux = "無" if s["lux"] is None else f'{s["lux"]:g} lux'
+print(f'glowd：{names.get(s["state"], s["state"])}　目標亮度 {s["target"]:g}%　光感 {lux}'
+      f'　自動亮度 {"開" if s["auto"] else "關"}　閒置 {s["idle"]} 秒')
+PY
+  else
+    echo "glowd：$(systemctl is-active glowd 2>/dev/null || true)"
+  fi
+}
+
+cmd_status() {
+  panel_status
+  daemon_status
+  kbd_status
+  echo "GNOME（$DM）：$(systemctl is-active "$DM" 2>/dev/null || true)　開機預設：$(systemctl get-default)"
+  echo "上蓋：$(cat /proc/acpi/button/lid/*/state 2>/dev/null | awk '{print $2}' || echo n/a)"
+  if command -v sensors >/dev/null; then
+    sensors 2>/dev/null | grep -Ei '^(Package id 0|Core 0|.*fan.*|Left side|Right side)' || true
+  else
+    for t in /sys/class/thermal/thermal_zone*; do
+      [ -r "$t/temp" ] || continue
+      echo "$(cat "$t/type")：$(( $(cat "$t/temp" 2>/dev/null || echo 0) / 1000 ))°C"
+    done
+    for f in /sys/class/hwmon/hwmon*/fan*_input; do
+      [ -r "$f" ] || continue
+      echo "風扇 $(basename "$f")：$(cat "$f") RPM"
+    done
+  fi
+}
+
+case "${1:-}" in
+  screen)  shift; cmd_screen "$@" ;;
+  blank)   shift; cmd_blank "$@" ;;
+  kbd)     shift; cmd_kbd "$@" ;;
+  gui)     shift; cmd_gui "$@" ;;
+  suspend) cmd_suspend ;;
+  nap)     shift; cmd_nap "$@" ;;
+  status)  cmd_status ;;
+  -h|--help|help|"") usage ;;
+  *)       usage; exit 1 ;;
+esac

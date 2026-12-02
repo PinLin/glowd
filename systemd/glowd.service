@@ -1,0 +1,20 @@
+[Unit]
+Description=Text console brightness, dimming and blanking daemon
+After=systemd-udevd.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/local/sbin/glowd
+Restart=on-failure
+RestartSec=3
+# 78 = 設定錯誤，重啟也沒用
+RestartPreventExitStatus=78
+RuntimeDirectory=glowd
+StateDirectory=glowd
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
