@@ -13,7 +13,7 @@ Debian 的文字主控台預設永不熄屏（kernel 參數 `consoleblank=0`）�
 | 元件 | 作用 |
 |---|---|
 | `glowd` | 常駐 daemon，以 systemd 服務執行。負責閒置變暗與關螢幕、按鍵或開蓋叫醒、闔蓋關螢幕、亮度鍵、鍵盤背光鍵、光感自動亮度 |
-| `glow` | 手動指令：立刻熄屏、鍵盤背光、看狀態、開關 GNOME、睡眠 |
+| `glow` | 手動指令：立刻熄屏、鍵盤背光、看狀態、睡眠 |
 | GRUB `consoleblank=300` | 備援。daemon 沒在跑時（開機早期、被停掉、當掉）由 kernel 在閒置 5 分鐘後熄屏 |
 
 `glowd` 只用 Python 標準函式庫，直接讀 `/dev/input/event*` 與 sysfs，不需要額外套件。
@@ -90,19 +90,17 @@ glow status                  # 「光感」欄位就是平滑後的 lux
 ## 手動指令
 
 ```bash
-glow status                  # 面板、daemon 狀態、GNOME、上蓋、溫度、風扇
+glow status                  # 面板、daemon 狀態、鍵盤背光、上蓋、溫度、風扇
 sudo glow screen off         # 立刻熄屏（ssh 不受影響；daemon 在跑時任何按鍵都能叫醒）
 sudo glow screen on          # 點亮
 sudo glow kbd off            # 關鍵盤背光；on = 50%，也可給 0–100
-sudo glow gui on             # 需要桌面時啟動 gdm，daemon 會自動讓出
-sudo glow gui off            # 用完停掉，並切回 tty1
 sudo glow suspend            # 睡眠（S3），開蓋或按鍵喚醒
 sudo glow nap 30             # 睡眠 30 分鐘後自動醒來
 sudo glowd --probe           # 列出 daemon 偵測到的硬體
 journalctl -u glowd -f       # 看 daemon 的狀態變化紀錄
 ```
 
-`status`、`screen status`、`kbd status`、`gui status` 不需要 root。
+`status`、`screen status`、`kbd status` 不需要 root。
 
 `glow blank <秒>` 只在 daemon 沒在跑時有用；daemon 執行中請改設定檔的 `OFF_AFTER`。
 
