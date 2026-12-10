@@ -13,7 +13,7 @@ In text mode, nothing handles the brightness or keyboard backlight keys either.
 | Component | Purpose |
 |---|---|
 | `glowd` | Daemon, run as a systemd service. Dims and turns off the screen when idle, wakes it on input or when the lid opens, turns it off when the lid closes, and handles the brightness and keyboard backlight keys |
-| `glow` | Manual commands: turn the screen off or on, set the keyboard backlight, show status, suspend |
+| `glow` | Manual commands: turn the screen off or on, set the brightness and keyboard backlight, show status, suspend |
 | GRUB `consoleblank=300` | Fallback. While glowd isn't running (early boot, stopped, crashed), the kernel blanks the console after 5 minutes of inactivity |
 
 `glowd` uses only the Python standard library and reads `/dev/input/event*` and sysfs directly; no extra packages are needed.
@@ -46,9 +46,9 @@ Safe to re-run; to update, pull and run it again.
 | Any key, trackpad or mouse input | Turns the screen back on at its previous brightness |
 | Lid closed | Turns the screen off immediately; while it is closed, keys on an external keyboard won't wake it |
 | Lid opened | Counts as activity and turns the screen on |
-| Brightness keys (F1/F2) | `KEY_STEP`% per press (default 6%), never below `MIN_BRIGHTNESS`%; the level is remembered |
-| Keyboard backlight keys (F5/F6) | `KBD_STEP`% per press (default 10%) |
-| Screen turns off / back on | The keyboard backlight turns off / is restored with it; if you change it in between, your setting wins |
+| Brightness keys (F1/F2) | `BRIGHTNESS_STEP`% per press (default 6%), never below `BRIGHTNESS_MIN`% (default 3%) |
+| Keyboard backlight keys (F5/F6) | `KBD_STEP`% per press (default 6%), never below `KBD_MIN`% (default 0%) |
+| Screen turns off / back on | The keyboard backlight turns off / comes back at its remembered level |
 | Panel turned on by something else while the lid is closed | Turned off again within 2 seconds |
 | Panel turned on by something else with the lid open | Counts as activity |
 | Resume from suspend | Counts as activity; brightness is reapplied |
@@ -70,23 +70,29 @@ sudo systemctl restart glowd
 Every setting in the file is documented there. The most useful ones:
 
 - `DIM_AFTER`, `OFF_AFTER`: set to 0 to never dim or never turn off
-- `MIN_BRIGHTNESS`: set to 0 to let the keys reach the hardware minimum (check by eye whether 0 turns the backlight off completely on your machine)
-- `KBD_FOLLOW_SCREEN=0`: leave the keyboard backlight alone when the screen turns off
+- `BRIGHTNESS_STEP`, `KBD_STEP`: how much each key press or `up`/`down` changes the level
+- `BRIGHTNESS_MIN`: set to 0 to let the screen reach the hardware minimum (check by eye whether 0 turns the backlight off completely on your machine)
+- `KBD_FOLLOW_SCREEN=0`: keep the keyboard backlight at its remembered level while the screen is off
 
 ## Manual commands
 
 ```bash
-glow status                  # panel, glowd state, keyboard backlight, lid, temperatures, fans
+glow status                  # panel, glowd state, brightness, keyboard backlight, lid, temperatures, fans
 sudo glow screen off         # turn the screen off now (ssh is unaffected; any key wakes it while glowd is running)
 sudo glow screen on          # turn it on
-sudo glow kbd off            # keyboard backlight off; on = 50%, or give 0-100
+sudo glow brightness 70      # screen brightness to 70%; also up or down
+sudo glow kbd off            # keyboard backlight off; on = the last level, or give 0-100, up or down
 sudo glow suspend            # suspend (S3); wake it by opening the lid or pressing a key
 sudo glow nap 30             # suspend and wake automatically after 30 minutes
 sudo glowd --probe           # list the hardware glowd detects
 journalctl -u glowd -f       # follow glowd's state changes
 ```
 
-`status`, `screen status` and `kbd status` don't need root.
+Screen brightness and keyboard backlight work the same way. The keys and `glow brightness`/`glow kbd` all change a level that glowd remembers across reboots; glowd applies it whenever the screen is on. Run without a value, `glow brightness` and `glow kbd` just show the level, which doesn't need root.
+
+If glowd isn't running, `glow brightness`/`glow kbd` with a number (or `on`/`off`) write the hardware directly and say that the setting won't be remembered.
+
+`status` and `screen status` don't need root either.
 
 `glow blank <seconds>` only works while glowd isn't running; while it is, change `OFF_AFTER` in the configuration file instead.
 
@@ -100,7 +106,7 @@ Suspending drops ssh and any VPN connections. The machine wakes only when you op
 python3 tests/simulate.py
 ```
 
-Runs glowd against fake sysfs files with a FIFO standing in for the input devices; it needs no root and never touches the real screen. It covers dimming, turning off, waking on input, brightness keys and their lower limit, keyboard backlight, saving and restoring the brightness across restarts, the lid, panels turned off or on by something else, stepping aside for GNOME, SIGTERM cleanup, and error handling.
+Runs glowd against fake sysfs files with a FIFO standing in for the input devices; it needs no root and never touches the real screen. It covers dimming, turning off, waking on input, the brightness and keyboard backlight keys and their lower limits, `glow brightness`/`glow kbd` through the control socket, saving and restoring both levels across restarts, the lid, panels turned off or on by something else, stepping aside for GNOME, SIGTERM cleanup, and error handling.
 
 ## Uninstall
 
@@ -108,7 +114,7 @@ Runs glowd against fake sysfs files with a FIFO standing in for the input device
 sudo ./uninstall.sh
 ```
 
-Disables and removes the daemon, its configuration, the saved brightness and `glow`, and removes `consoleblank` from GRUB; after a reboot the console goes back to never blanking.
+Disables and removes the daemon, its configuration, the saved brightness and keyboard levels, and `glow`, and removes `consoleblank` from GRUB; after a reboot the console goes back to never blanking.
 
 ## Implementation notes
 
@@ -117,3 +123,4 @@ Disables and removes the daemon, its configuration, the saved brightness and `gl
 - `setterm --blank force|poke` uses the TIOCLINUX ioctl, which acts on **stdin**. Run directly from ssh or tmux it fails with `terminal tmux-256color does not support --blank`, and even with `--term linux` and only stdout redirected to tty1 it returns `Inappropriate ioctl for device`. Both stdin and stdout have to point at `/dev/tty1`. (This was found by testing; the setterm man page only says vaguely that some options act on stdin.)
 - After a `force` blank the kernel won't unblank on a key press, so glowd issues `poke` when it sees input. While running, glowd sets the kernel's own blank timer to 0 so the two don't fight, and restores it on exit.
 - When fbcon blanks, i915 also puts the eDP output into DPMS Off and powers the panel down, so the power saving is the same as turning the screen off.
+- `glow brightness`/`glow kbd` talk to glowd through a Unix socket at `/run/glowd/control` (mode 0600, so only root can change settings) via `glowd --ctl`. glowd owns both levels; writing the backlight directly while it runs would be undone the next time it dims or wakes the screen. The exception is GNOME: when glowd takes over again after the desktop stops, it keeps the keyboard backlight level the desktop left.

@@ -4,9 +4,13 @@ set -euo pipefail
 
 TTY=/dev/tty1
 EDP=$(compgen -G '/sys/class/drm/card*-eDP-1' | head -1 || true)
-BL=$(compgen -G '/sys/class/backlight/*' | head -1 || true)
+# same preference order as glowd, so both use the same device
+BL=$({ compgen -G '/sys/class/backlight/gmux_backlight'; compgen -G '/sys/class/backlight/intel_backlight';
+      compgen -G '/sys/class/backlight/*'; } | head -1 || true)
 KBD=$(compgen -G '/sys/class/leds/*kbd_backlight' | head -1 || true)
 DM=gdm
+GLOWD=/usr/local/sbin/glowd
+STATE=/run/glowd/state.json
 
 usage() {
   cat <<USAGE
@@ -17,14 +21,18 @@ Usage: glow <command> [args]
   blank <seconds>           while glowd is not running, idle time before the console turns the screen off
                             (0 = never, max 3600); rounded up to whole minutes,
                             lasts until reboot
-  kbd on|off|<0-100>|status turn the keyboard backlight on/off or set a percentage (on = 50%)
+  brightness [<0-100>|up|down]
+                            show or set the screen brightness (glowd remembers it)
+  kbd [<0-100>|up|down|on|off]
+                            show or set the keyboard backlight (glowd remembers it;
+                            on = the last level that wasn't off)
   suspend                   suspend now (S3); wake it by opening the lid or pressing a key; ssh drops
   nap <minutes>             suspend and wake automatically after the given number of minutes (rtcwake)
-  status                    show panel, glowd, keyboard backlight, lid, temperatures, fans
+  status                    show panel, glowd, brightness, keyboard backlight, lid, temperatures, fans
 
 glowd handles idle dimming/blanking, the brightness keys and the keyboard backlight keys; it is configured in /etc/glowd.conf.
 
-status, screen status and kbd status do not need root; run the rest with sudo.
+status, screen status, and brightness or kbd without a value do not need root; run the rest with sudo.
 USAGE
 }
 
@@ -68,28 +76,63 @@ cmd_blank() {
   echo "Auto blank set to $(cat /sys/module/kernel/parameters/consoleblank) s (until reboot)"
 }
 
-kbd_status() {
-  if [ -n "$KBD" ]; then
-    local max; max=$(cat "$KBD/max_brightness")
-    echo "Keyboard backlight: $(( ($(cat "$KBD/brightness") * 100 + max / 2) / max ))%"
+daemon_up() {
+  systemctl is-active --quiet glowd 2>/dev/null && [ -r "$STATE" ]
+}
+
+state_field() {
+  python3 -c 'import json, sys; v = json.load(open(sys.argv[1])).get(sys.argv[2]); print("" if v is None else f"{v:g}")' \
+    "$STATE" "$1" 2>/dev/null
+}
+
+sysfs_pct() {
+  local max; max=$(cat "$1/max_brightness")
+  echo $(( ($(cat "$1/brightness") * 100 + max / 2) / max ))
+}
+
+# $1 = brightness | kbd; sets NAME, DEV and FIELD (the state.json key)
+level_target() {
+  if [ "$1" = brightness ]; then NAME="Screen brightness"; DEV=$BL; FIELD=target
+  else NAME="Keyboard backlight"; DEV=$KBD; FIELD=kbd; fi
+}
+
+level_status() {
+  local v
+  level_target "$1"
+  [ -n "$DEV" ] || { echo "$NAME: n/a"; return; }
+  if daemon_up && v=$(state_field "$FIELD") && [ -n "$v" ]; then
+    echo "$NAME: $v%"
   else
-    echo "Keyboard backlight: n/a"
+    echo "$NAME: $(sysfs_pct "$DEV")% (glowd not running)"
   fi
 }
 
-cmd_kbd() {
-  local arg="${1:-status}" pct
-  [ "$arg" = status ] && { kbd_status; return; }
-  [ -n "$KBD" ] || { echo "Keyboard backlight not found (/sys/class/leds/*kbd_backlight)" >&2; exit 1; }
+cmd_level() {
+  local what=$1 arg=${2:-status} reply rc pct
+  level_target "$what"
+  [ "$arg" = status ] && { level_status "$what"; return; }
+  [ -n "$DEV" ] || { echo "$NAME: no device found" >&2; exit 1; }
   case "$arg" in
-    off) pct=0 ;;
-    on)  pct=50 ;;
-    *)   [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg <= 100 )) || { usage; exit 1; }
-         pct=$(( 10#$arg )) ;;
+    up|down) ;;
+    on|off) [ "$what" = kbd ] || { usage; exit 1; } ;;
+    *) [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg <= 100 )) || { usage; exit 1; }; arg=$(( 10#$arg )) ;;
   esac
   need_root
-  echo $(( (pct * $(cat "$KBD/max_brightness") + 50) / 100 )) > "$KBD/brightness"
-  kbd_status
+  reply=$("$GLOWD" --ctl "$what" "$arg") && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "$NAME: $reply%"
+    return
+  fi
+  [ "$rc" -eq 3 ] || exit 1
+  # glowd isn't running: write the hardware directly, which glowd won't remember
+  case "$arg" in
+    up|down) echo "glowd is not running; give a number (0-100) instead" >&2; exit 1 ;;
+    on) pct=50 ;;
+    off) pct=0 ;;
+    *) pct=$arg ;;
+  esac
+  echo $(( (pct * $(cat "$DEV/max_brightness") + 50) / 100 )) > "$DEV/brightness"
+  echo "$NAME: $(sysfs_pct "$DEV")% (set directly; glowd is not running, so it won't be remembered)"
 }
 
 cmd_suspend() {
@@ -109,13 +152,12 @@ cmd_nap() {
 }
 
 daemon_status() {
-  local st=/run/glowd/state.json
-  if systemctl is-active --quiet glowd 2>/dev/null && [ -r "$st" ]; then
-    python3 - "$st" <<'PY' || echo "glowd: cannot parse state file"
+  if daemon_up; then
+    python3 - "$STATE" <<'PY' || echo "glowd: cannot parse state file"
 import json, sys
 s = json.load(open(sys.argv[1]))
 names = {"on": "on", "dim": "dimmed", "off": "off", "paused": "paused (GNOME in control)"}
-print(f'glowd: {names.get(s["state"], s["state"])}  target brightness {s["target"]:g}%  idle {s["idle"]} s')
+print(f'glowd: {names.get(s["state"], s["state"])}  idle {s["idle"]} s')
 PY
   else
     echo "glowd: $(systemctl is-active glowd 2>/dev/null || true)"
@@ -125,7 +167,8 @@ PY
 cmd_status() {
   panel_status
   daemon_status
-  kbd_status
+  level_status brightness
+  level_status kbd
   local boot="Default boot target: $(systemctl get-default)"
   if systemctl cat "$DM" >/dev/null 2>&1; then
     boot="GNOME ($DM): $(systemctl is-active "$DM" 2>/dev/null || true)  $boot"
@@ -149,7 +192,8 @@ cmd_status() {
 case "${1:-}" in
   screen)  shift; cmd_screen "$@" ;;
   blank)   shift; cmd_blank "$@" ;;
-  kbd)     shift; cmd_kbd "$@" ;;
+  brightness) shift; cmd_level brightness "$@" ;;
+  kbd)     shift; cmd_level kbd "$@" ;;
   suspend) cmd_suspend ;;
   nap)     shift; cmd_nap "$@" ;;
   status)  cmd_status ;;
