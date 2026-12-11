@@ -60,8 +60,8 @@ def key(code, value=1):
 
 
 def conf(**extra):
-    base = dict(DIM_AFTER=2, OFF_AFTER=4, BACKLIGHT=W + "/bl", LID=W + "/lid",
-                PANEL=W + "/dpms", KBD_BACKLIGHT=W + "/kbd", INPUTS=fifo, STATE_FILE=W + "/state.json", SAVE_FILE=W + "/user.json",
+    base = dict(DIM_AFTER=2, OFF_AFTER=4, SCREEN_BACKLIGHT=W + "/bl", LID=W + "/lid",
+                PANEL=W + "/dpms", KEYBOARD_BACKLIGHT=W + "/kbd", INPUTS=fifo, STATE_FILE=W + "/state.json", SAVE_FILE=W + "/user.json",
                 DM="glowd-test-nonexistent.service", CONTROL_SOCKET=W + "/control")
     base.update(extra)
     w("conf", "\n".join(f"{k}={v}" for k, v in base.items()))
@@ -103,7 +103,7 @@ press(KEY_UP); time.sleep(0.2); press(KEY_UP)
 wait("Brightness up twice gives 62%", lambda: bright() == 62, 2)
 press(KEY_DOWN)
 wait("Brightness down once gives 56%", lambda: bright() == 56, 2)
-wait("The brightness is saved", lambda: saved()["brightness"] == 56, 2)
+wait("The brightness is saved", lambda: saved()["screen"] == 56, 2)
 
 # 3. Lid
 w("lid", "state:      closed")
@@ -136,30 +136,30 @@ press(KBD_UP); time.sleep(0.2); press(KBD_UP)
 wait("Keyboard backlight up twice gives 12% (31/255)", lambda: kbd() == 31, 2)
 press(KBD_DOWN)
 wait("Keyboard backlight down once gives 6% (15/255)", lambda: kbd() == 15, 2)
-wait("The keyboard level is saved", lambda: saved()["kbd"] == 6, 2)
+wait("The keyboard level is saved", lambda: saved()["keyboard"] == 6, 2)
 wait("Keyboard backlight goes off with the screen", lambda: state()["state"] == "off" and kbd() == 0, 6)
 press(KEY_A)
 wait("Keyboard backlight comes back at 6% with the screen", lambda: state()["state"] == "on" and kbd() == 15, 2)
 
-# 6. glow brightness / glow kbd go through the control socket
-wait("glow brightness 70 sets and reports 70%", lambda: ctl("brightness", 70) == (0, "70") and bright() == 70, 3)
-wait("glow brightness up adds one step (76%)", lambda: ctl("brightness", "up") == (0, "76") and bright() == 76, 3)
-wait("The new brightness is saved", lambda: saved()["brightness"] == 76, 2)
-wait("glow brightness 101 is rejected", lambda: ctl("brightness", 101)[0] == 1 and bright() == 76, 3)
-wait("glow brightness on is rejected (kbd only)", lambda: ctl("brightness", "on")[0] == 1, 3)
-wait("glow kbd off turns it off", lambda: ctl("kbd", "off") == (0, "0") and kbd() == 0, 3)
-wait("glow kbd on returns to the last level that wasn't off (6%)", lambda: ctl("kbd", "on") == (0, "6") and kbd() == 15, 3)
-wait("glow kbd 40 sets 40% (102/255)", lambda: ctl("kbd", 40) == (0, "40") and kbd() == 102, 3)
-ctl("kbd", "off")
+# 6. glow screen / glow keyboard go through the control socket
+wait("glow screen 70 sets and reports 70%", lambda: ctl("screen", 70) == (0, "70") and bright() == 70, 3)
+wait("glow screen up adds one step (76%)", lambda: ctl("screen", "up") == (0, "76") and bright() == 76, 3)
+wait("The new brightness is saved", lambda: saved()["screen"] == 76, 2)
+wait("glow screen 101 is rejected", lambda: ctl("screen", 101)[0] == 1 and bright() == 76, 3)
+wait("Setting the screen level to on is rejected by glowd (glow screen on turns the screen on instead)", lambda: ctl("screen", "on")[0] == 1, 3)
+wait("glow keyboard off turns it off", lambda: ctl("keyboard", "off") == (0, "0") and kbd() == 0, 3)
+wait("glow keyboard on returns to the last level that wasn't off (6%)", lambda: ctl("keyboard", "on") == (0, "6") and kbd() == 15, 3)
+wait("glow keyboard 40 sets 40% (102/255)", lambda: ctl("keyboard", 40) == (0, "40") and kbd() == 102, 3)
+ctl("keyboard", "off")
 wait("Screen turns off while the keyboard backlight is off", lambda: state()["state"] == "off", 6)
 press(KEY_A)
 wait("A keyboard backlight turned off with glow stays off when the screen comes back",
      lambda: state()["state"] == "on" and (time.sleep(0.5) or True) and kbd() == 0, 3)
 wait("Screen is off again", lambda: state()["state"] == "off", 6)
-ctl("brightness", 40)
+ctl("screen", 40)
 press(KEY_A)
 wait("...and the screen comes back at that 40%", lambda: state()["state"] == "on" and bright() == 40, 3)
-ctl("kbd", 40)
+ctl("keyboard", 40)
 
 # 7. SIGTERM cleanup
 p.send_signal(signal.SIGTERM)
@@ -167,30 +167,30 @@ wait("SIGTERM exits cleanly (exit 0)", lambda: p.poll() == 0, 3)
 wait("Hands the blank timer back to the kernel (setterm --blank 5)", lambda: "--blank 5" in logtext(), 1)
 wait("Removes the state file and control socket on exit",
      lambda: not os.path.exists(os.path.join(W, "state.json")) and not os.path.exists(os.path.join(W, "control")), 1)
-wait("glow commands report that glowd is not reachable (exit 3)", lambda: ctl("brightness", 50)[0] == 3, 3)
+wait("glow commands report that glowd is not reachable (exit 3)", lambda: ctl("screen", 50)[0] == 3, 3)
 
 # 8. Both levels survive a restart
 w("bl/brightness", 20); w("kbd/brightness", 0)
 p = start()
-wait("Restores the saved 40% brightness after a restart", lambda: state()["target"] == 40 and bright() == 40, 4)
+wait("Restores the saved 40% brightness after a restart", lambda: state()["screen"] == 40 and bright() == 40, 4)
 wait("Restores the saved 40% keyboard backlight after a restart", lambda: kbd() == 102, 4)
 p.send_signal(signal.SIGTERM); p.wait(3)
 
 # 9. Lower limits
-w("user.json", json.dumps({"brightness": 5, "kbd": 3}))
+w("user.json", json.dumps({"screen": 5, "keyboard": 3}))
 p = start()
 wait("Starts at the saved 5%", lambda: bright() == 5, 3)
 press(KEY_DOWN)
-wait("Brightness down stops at BRIGHTNESS_MIN (3%)", lambda: bright() == 3, 2)
+wait("Brightness down stops at SCREEN_MIN (3%)", lambda: bright() == 3, 2)
 press(KEY_DOWN)
 wait("Further presses stay at 3%", lambda: (time.sleep(0.5) or True) and bright() == 3, 2)
 press(KBD_DOWN)
-wait("Keyboard backlight down stops at KBD_MIN (0%)", lambda: kbd() == 0, 2)
+wait("Keyboard backlight down stops at KEYBOARD_MIN (0%)", lambda: kbd() == 0, 2)
 p.send_signal(signal.SIGTERM); p.wait(3)
 
 # 10. Step aside while GNOME is running: systemd-journald, which is always running, stands in for the DM
 w("bl/brightness", 50)
-w("user.json", json.dumps({"brightness": 50, "kbd": 0}))
+w("user.json", json.dumps({"screen": 50, "keyboard": 0}))
 conf(DM="systemd-journald.service")
 p = start()
 wait("State is paused while the DM is running", lambda: state()["state"] == "paused", 4)
@@ -198,7 +198,7 @@ time.sleep(5)
 wait("While paused, idle time changes neither brightness nor screen", lambda: bright() == 50 and state()["state"] == "paused", 1)
 press(KEY_UP)
 wait("While paused, brightness keys are ignored", lambda: (time.sleep(0.5) or True) and bright() == 50, 2)
-wait("While paused, glow brightness is rejected", lambda: ctl("brightness", 80)[0] == 1 and bright() == 50, 3)
+wait("While paused, glow screen is rejected", lambda: ctl("screen", 80)[0] == 1 and bright() == 50, 3)
 p.send_signal(signal.SIGTERM); p.wait(3)
 
 # 11. DIM_AFTER/OFF_AFTER = 0 disable dimming and turning off
@@ -212,9 +212,9 @@ p.send_signal(signal.SIGTERM); p.wait(3)
 conf(DIM_AFTER="abc")
 p = start()
 wait("DIM_AFTER that isn't a number exits with 78", lambda: p.poll() == 78, 3)
-conf(BRIGHTNESS_STEP=-1)
+conf(SCREEN_STEP=-1)
 p = start()
-wait("A negative BRIGHTNESS_STEP exits with 78", lambda: p.poll() == 78, 3)
+wait("A negative SCREEN_STEP exits with 78", lambda: p.poll() == 78, 3)
 
 # 13. A corrupt preferences file or an unwritable backlight must not crash the daemon
 w("user.json", "[1]")

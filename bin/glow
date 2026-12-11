@@ -16,14 +16,13 @@ usage() {
   cat <<USAGE
 Usage: glow <command> [args]
 
-  screen off|on|status      turn the screen off / turn it on / show panel status
-                            (any key wakes it while glowd is running)
+  screen [<0-100>|up|down|off|on]
+                            show the screen, set its brightness (glowd remembers it),
+                            or turn it off/on now (any key wakes it while glowd is running)
   blank <seconds>           while glowd is not running, idle time before the console turns the screen off
                             (0 = never, max 3600); rounded up to whole minutes,
                             lasts until reboot
-  brightness [<0-100>|up|down]
-                            show or set the screen brightness (glowd remembers it)
-  kbd [<0-100>|up|down|on|off]
+  keyboard [<0-100>|up|down|on|off]
                             show or set the keyboard backlight (glowd remembers it;
                             on = the last level that wasn't off)
   suspend                   suspend now (S3); wake it by opening the lid or pressing a key; ssh drops
@@ -32,7 +31,7 @@ Usage: glow <command> [args]
 
 glowd handles idle dimming/blanking, the brightness keys and the keyboard backlight keys; it is configured in /etc/glowd.conf.
 
-status, screen status, and brightness or kbd without a value do not need root; run the rest with sudo.
+status, and screen or keyboard without a value, do not need root; run the rest with sudo.
 USAGE
 }
 
@@ -53,11 +52,11 @@ panel_status() {
 }
 
 cmd_screen() {
-  case "${1:-}" in
+  case "${1:-status}" in
     off)    need_root; setterm_tty --blank force; sleep 1; panel_status ;;
     on)     need_root; setterm_tty --blank poke;  sleep 1; panel_status ;;
-    status) panel_status ;;
-    *)      usage; exit 1 ;;
+    status) panel_status; level_status screen ;;
+    *)      cmd_level screen "$1" ;;
   esac
 }
 
@@ -90,10 +89,10 @@ sysfs_pct() {
   echo $(( ($(cat "$1/brightness") * 100 + max / 2) / max ))
 }
 
-# $1 = brightness | kbd; sets NAME, DEV and FIELD (the state.json key)
+# $1 = screen | keyboard; sets NAME, DEV and FIELD (the state.json key)
 level_target() {
-  if [ "$1" = brightness ]; then NAME="Screen brightness"; DEV=$BL; FIELD=target
-  else NAME="Keyboard backlight"; DEV=$KBD; FIELD=kbd; fi
+  if [ "$1" = screen ]; then NAME="Screen brightness"; DEV=$BL; FIELD=screen
+  else NAME="Keyboard backlight"; DEV=$KBD; FIELD=keyboard; fi
 }
 
 level_status() {
@@ -114,7 +113,7 @@ cmd_level() {
   [ -n "$DEV" ] || { echo "$NAME: no device found" >&2; exit 1; }
   case "$arg" in
     up|down) ;;
-    on|off) [ "$what" = kbd ] || { usage; exit 1; } ;;
+    on|off) [ "$what" = keyboard ] || { usage; exit 1; } ;;
     *) [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg <= 100 )) || { usage; exit 1; }; arg=$(( 10#$arg )) ;;
   esac
   need_root
@@ -167,8 +166,8 @@ PY
 cmd_status() {
   panel_status
   daemon_status
-  level_status brightness
-  level_status kbd
+  level_status screen
+  level_status keyboard
   local boot="Default boot target: $(systemctl get-default)"
   if systemctl cat "$DM" >/dev/null 2>&1; then
     boot="GNOME ($DM): $(systemctl is-active "$DM" 2>/dev/null || true)  $boot"
@@ -192,8 +191,7 @@ cmd_status() {
 case "${1:-}" in
   screen)  shift; cmd_screen "$@" ;;
   blank)   shift; cmd_blank "$@" ;;
-  brightness) shift; cmd_level brightness "$@" ;;
-  kbd)     shift; cmd_level kbd "$@" ;;
+  keyboard) shift; cmd_level keyboard "$@" ;;
   suspend) cmd_suspend ;;
   nap)     shift; cmd_nap "$@" ;;
   status)  cmd_status ;;

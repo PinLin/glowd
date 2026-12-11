@@ -10,15 +10,15 @@ EX_CONFIG = 78  # configuration error; the unit sets RestartPreventExitStatus so
 
 DEFAULTS = {
     "DIM_AFTER": "120", "DIM_PERCENT": "30", "OFF_AFTER": "300", "LID_CLOSED_OFF": "1",
-    "BRIGHTNESS_STEP": "6", "BRIGHTNESS_MIN": "3",
-    "DM": "gdm", "BACKLIGHT": "auto", "LID": "auto", "PANEL": "auto",
+    "SCREEN_STEP": "6", "SCREEN_MIN": "3",
+    "DM": "gdm", "SCREEN_BACKLIGHT": "auto", "LID": "auto", "PANEL": "auto",
     "TTY": "/dev/tty1", "INPUTS": "auto", "FALLBACK_BLANK": "300",
-    "KBD_BACKLIGHT": "auto", "KBD_FOLLOW_SCREEN": "1", "KBD_STEP": "6", "KBD_MIN": "0",
+    "KEYBOARD_BACKLIGHT": "auto", "KEYBOARD_FOLLOW_SCREEN": "1", "KEYBOARD_STEP": "6", "KEYBOARD_MIN": "0",
     "STATE_FILE": "/run/glowd/state.json", "SAVE_FILE": "/var/lib/glowd/user.json",
     "CONTROL_SOCKET": "/run/glowd/control",
 }
-NUMERIC = ["DIM_AFTER", "DIM_PERCENT", "OFF_AFTER", "BRIGHTNESS_STEP", "BRIGHTNESS_MIN", "FALLBACK_BLANK",
-           "KBD_STEP", "KBD_MIN"]
+NUMERIC = ["DIM_AFTER", "DIM_PERCENT", "OFF_AFTER", "SCREEN_STEP", "SCREEN_MIN", "FALLBACK_BLANK",
+           "KEYBOARD_STEP", "KEYBOARD_MIN"]
 
 _last_log = {}
 
@@ -108,16 +108,16 @@ class Daemon:
         self.cfg, self.dry = cfg, dry_run
         self.dim_after, self.dim_pct, self.off_after = num("DIM_AFTER"), num("DIM_PERCENT"), num("OFF_AFTER")
         self.lid_off = cfg["LID_CLOSED_OFF"] == "1"
-        self.step, self.b_min = num("BRIGHTNESS_STEP"), num("BRIGHTNESS_MIN")
+        self.step, self.b_min = num("SCREEN_STEP"), num("SCREEN_MIN")
         self.dm, self.tty = cfg["DM"], cfg["TTY"]
 
         auto = lambda k, pats: first(pats) if cfg[k] == "auto" else (None if cfg[k] == "none" else cfg[k])
-        self.bl = auto("BACKLIGHT", ["/sys/class/backlight/gmux_backlight",
+        self.bl = auto("SCREEN_BACKLIGHT", ["/sys/class/backlight/gmux_backlight",
                                      "/sys/class/backlight/intel_backlight", "/sys/class/backlight/*"])
         self.lid = auto("LID", ["/proc/acpi/button/lid/*/state"])
         self.panel = auto("PANEL", ["/sys/class/drm/card*-eDP-*/dpms", "/sys/class/drm/card*-LVDS-*/dpms"])
-        self.kbd = auto("KBD_BACKLIGHT", ["/sys/class/leds/*kbd_backlight"])
-        self.kbd_follow, self.kbd_step, self.kbd_min = cfg["KBD_FOLLOW_SCREEN"] == "1", num("KBD_STEP"), num("KBD_MIN")
+        self.kbd = auto("KEYBOARD_BACKLIGHT", ["/sys/class/leds/*kbd_backlight"])
+        self.kbd_follow, self.kbd_step, self.kbd_min = cfg["KEYBOARD_FOLLOW_SCREEN"] == "1", num("KEYBOARD_STEP"), num("KEYBOARD_MIN")
         try:
             self.kbd_max = int(read(self.kbd + "/max_brightness")) if self.kbd else 0
         except (OSError, ValueError):
@@ -150,9 +150,9 @@ class Daemon:
             except (TypeError, ValueError):
                 return fallback
             return min(100.0, max(0.0, v)) if math.isfinite(v) else fallback
-        self.brightness = saved_level("brightness", self.read_pct())
-        self.kbd_level = saved_level("kbd", (self.read_kbd() or 0) if self.kbd else 0)
-        self.kbd_on_level = saved_level("kbd_on", self.kbd_level or 50)
+        self.brightness = saved_level("screen", self.read_pct())
+        self.kbd_level = saved_level("keyboard", (self.read_kbd() or 0) if self.kbd else 0)
+        self.kbd_on_level = saved_level("keyboard_on", self.kbd_level or 50)
         self.ctl = None
 
     def read_pct(self):
@@ -252,7 +252,7 @@ class Daemon:
             log(f"Failed to write keyboard backlight: {e}", every=60)
 
     def sync_kbd(self):
-        """Keyboard backlight follows the remembered level, and is dark while the screen is off if KBD_FOLLOW_SCREEN is set."""
+        """Keyboard backlight follows the remembered level, and is dark while the screen is off if KEYBOARD_FOLLOW_SCREEN is set."""
         if self.kbd and not self.paused:
             self.set_kbd(0 if self.kbd_follow and self.state == "off" else self.kbd_level)
 
@@ -320,17 +320,17 @@ class Daemon:
         path = self.cfg["SAVE_FILE"]
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            write(path, json.dumps({"brightness": round(self.brightness, 1), "kbd": round(self.kbd_level, 1),
-                                   "kbd_on": round(self.kbd_on_level, 1)}))
+            write(path, json.dumps({"screen": round(self.brightness, 1), "keyboard": round(self.kbd_level, 1),
+                                   "keyboard_on": round(self.kbd_on_level, 1)}))
         except OSError as e:
             log(f"Cannot save brightness preference: {e}", every=60)
 
     def write_state(self):
         path = self.cfg["STATE_FILE"]
         st = {"state": "paused" if self.paused else self.state, "lid_closed": self.lid_closed(),
-              "target": round(self.target(), 1), "applied": None if self.applied is None else round(self.applied, 1),
+              "screen": round(self.target(), 1), "applied": None if self.applied is None else round(self.applied, 1),
               "idle": round(now() - self.last_activity), "backlight": self.bl,
-              "kbd": None if not self.kbd else round(self.kbd_level, 1), "inputs": sorted(self.fds)}
+              "keyboard": None if not self.kbd else round(self.kbd_level, 1), "inputs": sorted(self.fds)}
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             write(path + ".tmp", json.dumps(st, ensure_ascii=False))
@@ -506,7 +506,7 @@ class Daemon:
             sock.setblocking(False)
             self.ctl = sock
         except OSError as e:
-            log(f"Cannot open control socket {path}: {e}; glow brightness/kbd will not reach glowd")
+            log(f"Cannot open control socket {path}: {e}; glow screen/keyboard levels will not reach glowd")
 
     def handle_control(self):
         try:
@@ -522,12 +522,12 @@ class Daemon:
                 pass
 
     def command(self, words):
-        if len(words) != 2 or words[0] not in ("brightness", "kbd"):
-            return "error usage: brightness|kbd <0-100>|up|down (kbd also on|off)"
+        if len(words) != 2 or words[0] not in ("screen", "keyboard"):
+            return "error usage: screen|keyboard <0-100>|up|down (keyboard also on|off)"
         what, arg = words
         if self.paused:
             return f"error {self.dm} is running; the desktop controls the screen"
-        if what == "brightness":
+        if what == "screen":
             new = self.parse_level(arg, self.brightness, self.step, self.b_min)
             if new is None:
                 return "error expected 0-100, up or down"
@@ -624,7 +624,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="do not call setterm, only log (for testing)")
     ap.add_argument("--probe", action="store_true", help="list detected hardware and exit")
     ap.add_argument("--ctl", nargs=2, metavar=("WHAT", "VALUE"),
-                    help="ask the running glowd to set brightness or kbd to 0-100/up/down (kbd also on/off)")
+                    help="ask the running glowd to set the screen or keyboard level to 0-100/up/down (keyboard also on/off)")
     args = ap.parse_args()
     cfg = load_config(args.config)
     if args.ctl:
