@@ -130,7 +130,7 @@ cmd_level() {
 cmd_blank() {
   need_root
   if systemctl is-active --quiet glowd 2>/dev/null; then
-    echo "glowd is running and controls the blank timeout: edit OFF_AFTER in /etc/glowd.conf, then sudo systemctl restart glowd" >&2
+    echo "glowd is running and controls the blank timeout: edit SCREEN_OFF_AFTER in /etc/glowd.conf, then sudo systemctl restart glowd" >&2
     exit 1
   fi
   local sec="${1:-}"

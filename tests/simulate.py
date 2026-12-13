@@ -60,7 +60,7 @@ def key(code, value=1):
 
 
 def conf(**extra):
-    base = dict(DIM_AFTER=2, OFF_AFTER=4, SCREEN_BACKLIGHT=W + "/bl", LID=W + "/lid",
+    base = dict(SCREEN_DIM_AFTER=2, SCREEN_OFF_AFTER=4, KEYBOARD_OFF_AFTER=4, SCREEN_BACKLIGHT=W + "/bl", LID=W + "/lid",
                 PANEL=W + "/dpms", KEYBOARD_BACKLIGHT=W + "/kbd", INPUTS=fifo, STATE_FILE=W + "/state.json", SAVE_FILE=W + "/user.json",
                 DM="glowd-test-nonexistent.service", CONTROL_SOCKET=W + "/control")
     base.update(extra)
@@ -230,15 +230,36 @@ wait("While paused, brightness keys are ignored", lambda: (time.sleep(0.5) or Tr
 wait("While paused, glow screen is rejected", lambda: ctl("screen", 80)[0] == 1 and bright() == 50, 3)
 p.send_signal(signal.SIGTERM); p.wait(3)
 
-# 11. DIM_AFTER/OFF_AFTER = 0 disable dimming and turning off
-conf(DIM_AFTER=0, OFF_AFTER=0)
+# 11. SCREEN_DIM_AFTER/SCREEN_OFF_AFTER = 0 disable dimming and turning off
+conf(SCREEN_DIM_AFTER=0, SCREEN_OFF_AFTER=0)
 p = start()
 time.sleep(3)
-wait("With DIM_AFTER/OFF_AFTER = 0 the screen never dims", lambda: state()["state"] == "on", 1)
+wait("With SCREEN_DIM_AFTER/SCREEN_OFF_AFTER = 0 the screen never dims", lambda: state()["state"] == "on", 1)
+p.send_signal(signal.SIGTERM); p.wait(3)
+
+# 11b. The keyboard backlight has its own inactivity timeout, like macOS
+w("user.json", json.dumps({"screen": 50, "keyboard": 40})); w("kbd/brightness", 0)
+conf(SCREEN_DIM_AFTER=0, SCREEN_OFF_AFTER=0, KEYBOARD_OFF_AFTER=1)
+p = start()
+wait("Keyboard backlight starts at its saved 40% (102/255)", lambda: kbd() == 102, 3)
+wait("...and turns off after 1 s idle while the screen stays on", lambda: kbd() == 0 and state()["state"] == "on", 4)
+press(KBD_UP)
+wait("The first F6 press only brings it back at 40%", lambda: kbd() == 102 and saved()["keyboard"] == 40, 2)
+press(KBD_UP)
+wait("The next press adjusts it (46%, 117/255)", lambda: kbd() == 117, 2)
+p.send_signal(signal.SIGTERM); p.wait(3)
+conf(SCREEN_DIM_AFTER=0, SCREEN_OFF_AFTER=0, KEYBOARD_OFF_AFTER=0)
+p = start()
+time.sleep(3)
+wait("With KEYBOARD_OFF_AFTER = 0 it never turns off for inactivity", lambda: kbd() == 117, 1)
+w("lid", "state:      closed")
+wait("...but it still turns off when the lid closes", lambda: kbd() == 0, 3)
+w("lid", "state:      open")
+wait("...and comes back when the lid opens", lambda: kbd() == 117, 3)
 p.send_signal(signal.SIGTERM); p.wait(3)
 
 # 12. A configuration error must exit with 78 (so systemd doesn't restart it endlessly)
-for bad, desc in ((dict(DIM_AFTER="abc"), "DIM_AFTER that isn't a number"), (dict(SCREEN_STEP="nan"), "SCREEN_STEP = nan"),
+for bad, desc in ((dict(SCREEN_DIM_AFTER="abc"), "SCREEN_DIM_AFTER that isn't a number"), (dict(SCREEN_STEP="nan"), "SCREEN_STEP = nan"),
                   (dict(SCREEN_STEP=0), "SCREEN_STEP = 0"), (dict(KEYBOARD_STEP=-1), "A negative KEYBOARD_STEP"),
                   (dict(SCREEN_STEP=150), "SCREEN_STEP above 100")):
     conf(**bad)

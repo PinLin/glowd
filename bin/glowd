@@ -9,15 +9,15 @@ EVENT = struct.Struct("llHHi")  # struct input_event (64-bit)
 EX_CONFIG = 78  # configuration error; the unit sets RestartPreventExitStatus so systemd won't restart forever
 
 DEFAULTS = {
-    "DIM_AFTER": "120", "DIM_PERCENT": "30", "OFF_AFTER": "300", "LID_CLOSED_OFF": "1",
+    "SCREEN_DIM_AFTER": "120", "SCREEN_DIM_PERCENT": "30", "SCREEN_OFF_AFTER": "300", "LID_CLOSED_OFF": "1",
     "SCREEN_STEP": "6",
     "DM": "gdm", "SCREEN_BACKLIGHT": "auto", "LID": "auto", "PANEL": "auto",
     "TTY": "/dev/tty1", "INPUTS": "auto", "FALLBACK_BLANK": "300",
-    "KEYBOARD_BACKLIGHT": "auto", "KEYBOARD_AUTO_OFF": "1", "KEYBOARD_STEP": "6",
+    "KEYBOARD_BACKLIGHT": "auto", "KEYBOARD_OFF_AFTER": "300", "KEYBOARD_STEP": "6",
     "STATE_FILE": "/run/glowd/state.json", "SAVE_FILE": "/var/lib/glowd/user.json",
     "CONTROL_SOCKET": "/run/glowd/control",
 }
-NUMERIC = ["DIM_AFTER", "DIM_PERCENT", "OFF_AFTER", "SCREEN_STEP", "FALLBACK_BLANK",
+NUMERIC = ["SCREEN_DIM_AFTER", "SCREEN_DIM_PERCENT", "SCREEN_OFF_AFTER", "KEYBOARD_OFF_AFTER", "SCREEN_STEP", "FALLBACK_BLANK",
            "KEYBOARD_STEP"]
 
 _last_log = {}
@@ -143,10 +143,10 @@ class Daemon:
         auto = lambda k, pats: first(pats) if cfg[k] == "auto" else (None if cfg[k] == "none" else cfg[k])
         self.cfg, self.dry = cfg, dry_run
         self.dm, self.tty = cfg["DM"], cfg["TTY"]
-        self.dim_after, self.dim_pct, self.off_after = num("DIM_AFTER"), num("DIM_PERCENT"), num("OFF_AFTER")
+        self.dim_after, self.dim_pct, self.off_after = num("SCREEN_DIM_AFTER"), num("SCREEN_DIM_PERCENT"), num("SCREEN_OFF_AFTER")
         self.lid_off = cfg["LID_CLOSED_OFF"] == "1"
         self.step = num("SCREEN_STEP")
-        self.kbd_auto_off, self.kbd_step = cfg["KEYBOARD_AUTO_OFF"] == "1", num("KEYBOARD_STEP")
+        self.kbd_off_after, self.kbd_step = num("KEYBOARD_OFF_AFTER"), num("KEYBOARD_STEP")
         self.fixed_inputs = None if cfg["INPUTS"] == "auto" else cfg["INPUTS"].split(",")
 
         self.bl = auto("SCREEN_BACKLIGHT", ["/sys/class/backlight/gmux_backlight",
@@ -250,9 +250,9 @@ class Daemon:
         return "on"
 
     def kbd_should_be_dark(self):
-        """Like macOS: the keyboard backlight goes dark when nobody is using the machine (idle long enough to turn the
-        screen off, or the lid closed), independent of the screen brightness the user chose."""
-        return self.kbd_auto_off and (self.lid_forces_off() or self.idle_off())
+        """Like macOS: the keyboard backlight has its own inactivity timeout and goes dark when the lid closes,
+        independent of the screen brightness the user chose."""
+        return self.lid_forces_off() or (self.kbd_off_after > 0 and self.idle() >= self.kbd_off_after)
 
     # Output to the hardware
 
@@ -430,11 +430,12 @@ class Daemon:
         self.set_screen_level(new)
 
     def on_kbd_key(self, code):
+        was_dark = self.kbd_dark
         self.mark_activity()
         if self.paused or not self.kbd:
             return
-        # with auto-off, the first press on a screen dimmed or turned off by idle only wakes the machine
-        if not self.asleep() or not self.kbd_auto_off:
+        # the first press on a keyboard backlight turned off for inactivity only brings it back
+        if not was_dark:
             new = step_level(round(self.kbd_level), self.kbd_step, code == KEY_KBDILLUMUP)
             self.set_kbd_level(new)
             log(f"Keyboard backlight key -> {new:.0f}%")

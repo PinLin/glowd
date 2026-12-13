@@ -41,14 +41,14 @@ Safe to re-run; to update, pull and run it again.
 
 | Situation | Result |
 |---|---|
-| Idle for `DIM_AFTER` seconds (default 120) | Fades to `DIM_PERCENT`% of the current brightness (default 30%) |
-| Idle for `OFF_AFTER` seconds (default 300) | Turns the screen off (the panel is powered down, not just blacked out) |
+| Idle for `SCREEN_DIM_AFTER` seconds (default 120) | Fades to `SCREEN_DIM_PERCENT`% of the current brightness (default 30%) |
+| Idle for `SCREEN_OFF_AFTER` seconds (default 300) | Turns the screen off (the panel is powered down, not just blacked out) |
 | Any key, trackpad or mouse input | Turns a screen turned off for inactivity back on at its brightness (not when the brightness is 0). If the screen is dimmed or off, the first brightness key press only wakes it |
 | Lid closed | Turns the screen off immediately; while it is closed, keys on an external keyboard won't wake it |
 | Lid opened | Counts as activity and turns the screen on (unless the brightness is 0) |
 | Brightness keys (F1/F2) | `SCREEN_STEP`% per press (default 6%), all the way down to 0, where the panel is powered off. At 0 the screen stays dark (other keys don't light it) until F2 or `glow screen` raises the level |
 | Keyboard backlight keys (F5/F6) | `KEYBOARD_STEP`% per press (default 6%), down to 0 (off) |
-| Idle for `OFF_AFTER` seconds, or lid closed | The keyboard backlight turns off too, and comes back at its level on the next input. Otherwise the keyboard backlight is independent of the screen: setting the screen to 0 leaves it alone |
+| Idle for `KEYBOARD_OFF_AFTER` seconds (default 300), or lid closed | The keyboard backlight turns off, and comes back at its level on the next input; the first F5/F6 press only brings it back. Otherwise the keyboard backlight is independent of the screen: setting the screen to 0 leaves it alone |
 | Panel turned on by something else while the lid is closed | Turned off again within 2 seconds |
 | Panel turned on by something else with the lid open | Counts as activity |
 | Resume from suspend | Counts as activity; brightness is reapplied |
@@ -69,9 +69,9 @@ sudo systemctl restart glowd
 
 Every setting in the file is documented there. The most useful ones:
 
-- `DIM_AFTER`, `OFF_AFTER`: set to 0 to never dim or never turn off
+- `SCREEN_DIM_AFTER`, `SCREEN_OFF_AFTER`: set to 0 to never dim or never turn off
 - `SCREEN_STEP`, `KEYBOARD_STEP`: how much each key press changes the screen or keyboard level
-- `KEYBOARD_AUTO_OFF=0`: never turn the keyboard backlight off for inactivity or a closed lid
+- `KEYBOARD_OFF_AFTER`: idle seconds before the keyboard backlight turns off; 0 = never (it still turns off while the lid is closed)
 
 ## Manual commands
 
@@ -91,7 +91,7 @@ Both commands take only a number from 0 to 100, and glowd remembers the level ac
 
 If glowd isn't running, the number is applied to the hardware directly, with a note that it won't be remembered.
 
-`glow blank <seconds>` only works while glowd isn't running; while it is, change `OFF_AFTER` in the configuration file instead.
+`glow blank <seconds>` only works while glowd isn't running; while it is, change `SCREEN_OFF_AFTER` in the configuration file instead.
 
 After `glow screen 0`, `status` shows `DPMS: Off`. The backlight value in sysfs may not change; that is just the ACPI layer not updating, and the panel is in fact powered down.
 
