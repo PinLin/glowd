@@ -55,6 +55,18 @@ def first(patterns):
     return None
 
 
+def clamp_level(v):
+    return float(round(min(100.0, max(0.0, v))))
+
+
+def step_level(cur, step, up):
+    return min(100.0, cur + step) if up else max(0.0, cur - step)
+
+
+def pct_to_raw(pct, top):
+    return max(0, min(top, int(pct * top / 100 + 0.5)))
+
+
 def load_config(path):
     cfg = dict(DEFAULTS)
     try:
@@ -69,12 +81,13 @@ def load_config(path):
     errors = []
     for k in NUMERIC:
         try:
-            if not math.isfinite(float(cfg[k])):
-                errors.append(f"{k}={cfg[k]} is not a number")
-            elif float(cfg[k]) < 0:
-                errors.append(f"{k} must not be negative")
+            v = float(cfg[k])
         except ValueError:
+            v = math.nan  # report unparsable values the same way as nan/inf
+        if not math.isfinite(v):
             errors.append(f"{k}={cfg[k]} is not a number")
+        elif v < 0:
+            errors.append(f"{k} must not be negative")
     if not errors:
         for k in ("SCREEN_STEP", "KEYBOARD_STEP"):
             if float(cfg[k]) <= 0:
@@ -83,6 +96,22 @@ def load_config(path):
         print(f"{path}: invalid configuration: " + "; ".join(errors), file=sys.stderr, flush=True)
         sys.exit(EX_CONFIG)
     return cfg
+
+
+def load_saved(path):
+    try:
+        saved = json.loads(read(path))
+    except (OSError, ValueError):
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def saved_level(saved, key, fallback):
+    try:
+        v = float(saved.get(key, fallback))
+    except (TypeError, ValueError):
+        return fallback
+    return clamp_level(v) if math.isfinite(v) else fallback
 
 
 def scan_inputs():
@@ -111,62 +140,58 @@ def scan_inputs():
 class Daemon:
     def __init__(self, cfg, dry_run=False):
         num = lambda k: float(cfg[k])
+        auto = lambda k, pats: first(pats) if cfg[k] == "auto" else (None if cfg[k] == "none" else cfg[k])
         self.cfg, self.dry = cfg, dry_run
+        self.dm, self.tty = cfg["DM"], cfg["TTY"]
         self.dim_after, self.dim_pct, self.off_after = num("DIM_AFTER"), num("DIM_PERCENT"), num("OFF_AFTER")
         self.lid_off = cfg["LID_CLOSED_OFF"] == "1"
         self.step = num("SCREEN_STEP")
-        self.dm, self.tty = cfg["DM"], cfg["TTY"]
+        self.kbd_auto_off, self.kbd_step = cfg["KEYBOARD_AUTO_OFF"] == "1", num("KEYBOARD_STEP")
+        self.fixed_inputs = None if cfg["INPUTS"] == "auto" else cfg["INPUTS"].split(",")
 
-        auto = lambda k, pats: first(pats) if cfg[k] == "auto" else (None if cfg[k] == "none" else cfg[k])
         self.bl = auto("SCREEN_BACKLIGHT", ["/sys/class/backlight/gmux_backlight",
-                                     "/sys/class/backlight/intel_backlight", "/sys/class/backlight/*"])
+                                            "/sys/class/backlight/intel_backlight", "/sys/class/backlight/*"])
         self.lid = auto("LID", ["/proc/acpi/button/lid/*/state"])
         self.panel = auto("PANEL", ["/sys/class/drm/card*-eDP-*/dpms", "/sys/class/drm/card*-LVDS-*/dpms"])
         self.kbd = auto("KEYBOARD_BACKLIGHT", ["/sys/class/leds/*kbd_backlight"])
-        self.kbd_auto_off, self.kbd_step = cfg["KEYBOARD_AUTO_OFF"] == "1", num("KEYBOARD_STEP")
-        self.kbd_dark = None  # whether the keyboard backlight is currently held dark by idle/lid
         try:
             self.kbd_max = int(read(self.kbd + "/max_brightness")) if self.kbd else 0
         except (OSError, ValueError):
-            self.kbd = None
-        self.fixed_inputs = None if cfg["INPUTS"] == "auto" else cfg["INPUTS"].split(",")
+            self.kbd, self.kbd_max = None, 0
         if not self.bl:
             print("No backlight device found (/sys/class/backlight is empty)", file=sys.stderr)
             sys.exit(EX_CONFIG)
-        self.max = int(read(self.bl + "/max_brightness"))
+        self.bl_max = int(read(self.bl + "/max_brightness"))
 
         self.fds, self.paths, self.failed = {}, {}, set()
+        self.ctl = None
         self.state, self.paused, self.gui, self.applied = "on", False, False, None
+        self.kbd_dark = None  # whether the keyboard backlight is currently held dark by idle/lid
+        self.last_key = {}
         self.lid_was_closed = self.lid_closed()
         t = now()
         self.last_activity = self.t_try = self.t_panel = t
         self.t_scan = self.t_gui = self.t_state = self.t_tick = self.t_enforce = 0.0
         self.sleep_offset = t - time.monotonic()
-        self.last_key = {}
 
-        saved = {}
-        try:
-            saved = json.loads(read(cfg["SAVE_FILE"]))
-        except (OSError, ValueError):
-            pass
-        if not isinstance(saved, dict):
-            saved = {}
-        def saved_level(key, fallback):
-            try:
-                v = float(saved.get(key, fallback))
-            except (TypeError, ValueError):
-                return fallback
-            return float(round(min(100.0, max(0.0, v)))) if math.isfinite(v) else fallback
+        saved = load_saved(cfg["SAVE_FILE"])
         # with no saved level, start from the hardware, but never dark: 0 has to be chosen explicitly
-        self.brightness = saved_level("screen", max(self.step, round(self.read_pct())))
-        self.kbd_level = saved_level("keyboard", (self.read_kbd() or 0) if self.kbd else 0)
-        self.ctl = None
+        self.screen_level = saved_level(saved, "screen", max(self.step, round(self.read_screen_pct())))
+        self.kbd_level = saved_level(saved, "keyboard", self.read_kbd_pct() or 0)
 
-    def read_pct(self):
+    # Hardware readings
+
+    def read_screen_pct(self):
         try:
-            return int(read(self.bl + "/brightness")) * 100 / self.max
+            return int(read(self.bl + "/brightness")) * 100 / self.bl_max
         except (OSError, ValueError, ZeroDivisionError):
             return 50.0
+
+    def read_kbd_pct(self):
+        try:
+            return int(read(self.kbd + "/brightness")) * 100 / self.kbd_max
+        except (OSError, ValueError, ZeroDivisionError, TypeError):
+            return None
 
     def lid_closed(self):
         try:
@@ -180,12 +205,6 @@ class Daemon:
         except OSError:
             return False
 
-    def read_kbd(self):
-        try:
-            return int(read(self.kbd + "/brightness")) * 100 / self.kbd_max
-        except (OSError, ValueError, ZeroDivisionError, TypeError):
-            return None
-
     def gui_active(self):
         if not self.dm:
             return False
@@ -195,18 +214,43 @@ class Daemon:
             log(f"Failed to query {self.dm} status, keeping the previous result: {e}", every=60)
             return self.gui
 
-    def target(self):
-        return min(100.0, max(0.0, self.brightness))
+    # What the screen and keyboard should be doing
+
+    def screen_target(self):
+        # a level that fell back to the hardware or SCREEN_STEP is not clamped when loaded
+        return min(100.0, max(0.0, self.screen_level))
+
+    def idle(self):
+        return now() - self.last_activity
+
+    def lid_forces_off(self):
+        return self.lid_off and self.lid_closed()
+
+    def idle_off(self):
+        return self.off_after > 0 and self.idle() >= self.off_after
+
+    def asleep(self):
+        """Dimmed or turned off by idle or the lid (not by the user choosing level 0): the next input wakes it."""
+        return self.state != "on" and self.screen_target() > 0
+
+    def mark_activity(self, t=None):
+        self.last_activity = now() if t is None else t
 
     def desired_state(self):
-        if self.target() <= 0 or (self.lid_off and self.lid_closed()):  # level 0 means no light at all
+        if self.screen_target() <= 0 or self.lid_forces_off():  # level 0 means no light at all
             return "off"
-        idle = now() - self.last_activity
-        if self.off_after > 0 and idle >= self.off_after:
+        if self.idle_off():
             return "off"
-        if self.dim_after > 0 and idle >= self.dim_after:
+        if self.dim_after > 0 and self.idle() >= self.dim_after:
             return "dim"
         return "on"
+
+    def kbd_should_be_dark(self):
+        """Like macOS: the keyboard backlight goes dark when nobody is using the machine (idle long enough to turn the
+        screen off, or the lid closed), independent of the screen brightness the user chose."""
+        return self.kbd_auto_off and (self.lid_forces_off() or self.idle_off())
+
+    # Output to the hardware
 
     def console(self, *args):
         """setterm's blank options use the TIOCLINUX ioctl on stdin, so both stdin and stdout must be the console.
@@ -233,8 +277,19 @@ class Daemon:
             return False
         return True
 
-    def set_brightness(self, pct, fade=True):
-        raw = max(0, min(self.max, int(pct * self.max / 100 + 0.5)))
+    def blank(self):
+        return self.console("--blank", "force")
+
+    def unblank(self):
+        return self.console("--blank", "poke")
+
+    def set_blank_timer(self, minutes):
+        self.console("--blank", str(minutes))
+        if not self.paused and self.screen_target() <= 0:
+            self.blank()  # setting the timer can unblank the console; keep level 0 dark
+
+    def write_screen(self, pct, fade=True):
+        raw = pct_to_raw(pct, self.bl_max)
         if pct > 0:
             raw = max(1, raw)  # a dimmed low level must not round down to dark
         try:
@@ -252,85 +307,48 @@ class Daemon:
             return
         self.applied = pct
 
-    def set_kbd(self, pct):
+    def write_kbd(self, pct):
         if not self.kbd:
             return
         try:
-            write(self.kbd + "/brightness", max(0, min(self.kbd_max, int(pct * self.kbd_max / 100 + 0.5))))
+            write(self.kbd + "/brightness", pct_to_raw(pct, self.kbd_max))
         except OSError as e:
             log(f"Failed to write keyboard backlight: {e}", every=60)
 
-    def kbd_should_be_dark(self):
-        """Like macOS: the keyboard backlight goes dark when nobody is using the machine (idle long enough to turn the
-        screen off, or the lid closed), independent of the screen brightness the user chose."""
-        if not self.kbd_auto_off:
-            return False
-        idle = now() - self.last_activity
-        return (self.lid_off and self.lid_closed()) or (self.off_after > 0 and idle >= self.off_after)
-
-    def sync_kbd(self):
-        if self.kbd and not self.paused:
-            self.kbd_dark = self.kbd_should_be_dark()
-            self.set_kbd(0 if self.kbd_dark else self.kbd_level)
-
-    def update_kbd(self):
-        if self.kbd and not self.paused and self.kbd_dark != self.kbd_should_be_dark():
-            self.sync_kbd()
-
-    def mark_activity(self, t=None):
-        self.last_activity = now() if t is None else t
-
-    def set_screen_level(self, level):
-        """Remember a new level; 0 powers the panel off (and keeps it off), anything else lights the screen at that level."""
-        self.brightness = float(round(max(0.0, min(100.0, level))))
-        self.save_user()
-        if self.brightness <= 0:
-            self.apply()
-            return
-        self.mark_activity()
-        if self.state == "on":
-            self.set_brightness(self.target(), fade=False)
-        else:
-            self.apply(fade=False)
-
-    def set_kbd_level(self, level):
-        self.kbd_level = float(round(max(0.0, min(100.0, level))))
-        self.save_user()
-        self.sync_kbd()
-
     def apply(self, fade=True):
+        """Bring the screen and keyboard backlight in line with desired_state()."""
         if self.paused:
             return
         want = self.desired_state()
         if want == "off":
-            if self.state != "off":
-                if not self.console("--blank", "force"):
-                    return  # blanking failed: keep the state and retry on the next tick
+            if self.state != "off" and not self.blank():
+                return  # blanking failed: keep the state and retry on the next tick
         else:
             if self.state == "off":
-                self.console("--blank", "poke")
+                self.unblank()
                 self.applied = None
-            pct = self.target() if want == "on" else self.target() * self.dim_pct / 100
+            pct = self.screen_target() if want == "on" else self.screen_target() * self.dim_pct / 100
             if self.applied is None or abs(pct - self.applied) >= 0.5:
-                self.set_brightness(pct, fade)
+                self.write_screen(pct, fade)
         if want != self.state:
-            log(f"{self.state} -> {want} (brightness {self.target():.0f}%)")
+            log(f"{self.state} -> {want} (brightness {self.screen_target():.0f}%)")
             self.state = want
         self.update_kbd()
 
-    def save_user(self):
-        path = self.cfg["SAVE_FILE"]
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            write(path, json.dumps({"screen": round(self.brightness, 1), "keyboard": round(self.kbd_level, 1)}))
-        except OSError as e:
-            log(f"Cannot save brightness preference: {e}", every=60)
+    def update_kbd(self, force=False):
+        """Write the keyboard backlight when its idle/lid darkness changes, or always with force."""
+        if not self.kbd or self.paused:
+            return
+        dark = self.kbd_should_be_dark()
+        if force or dark != self.kbd_dark:
+            self.kbd_dark = dark
+            self.write_kbd(0 if dark else self.kbd_level)
 
     def write_state(self):
         path = self.cfg["STATE_FILE"]
         st = {"state": "paused" if self.paused else self.state, "lid_closed": self.lid_closed(),
-              "screen": round(self.target(), 1), "applied": None if self.applied is None else round(self.applied, 1),
-              "idle": round(now() - self.last_activity), "backlight": self.bl,
+              "screen": round(self.screen_target(), 1), "applied": None if self.applied is None else round(self.applied, 1),
+              "idle": round(self.idle()), "backlight": self.bl,
               "keyboard": None if not self.kbd else round(self.kbd_level, 1), "inputs": sorted(self.fds)}
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -338,6 +356,36 @@ class Daemon:
             os.replace(path + ".tmp", path)
         except OSError:
             pass
+
+    # Changing the remembered levels
+
+    def set_screen_level(self, level):
+        """Remember a new level; 0 powers the panel off (and keeps it off), anything else lights the screen at that level."""
+        self.screen_level = clamp_level(level)
+        self.save_user()
+        if self.screen_level <= 0:
+            self.apply()
+            return
+        self.mark_activity()
+        if self.state == "on":
+            self.write_screen(self.screen_target(), fade=False)
+        else:
+            self.apply(fade=False)
+
+    def set_kbd_level(self, level):
+        self.kbd_level = clamp_level(level)
+        self.save_user()
+        self.update_kbd(force=True)
+
+    def save_user(self):
+        path = self.cfg["SAVE_FILE"]
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write(path, json.dumps({"screen": round(self.screen_level, 1), "keyboard": round(self.kbd_level, 1)}))
+        except OSError as e:
+            log(f"Cannot save brightness preference: {e}", every=60)
+
+    # Input events
 
     def on_activity(self):
         t = now()
@@ -353,11 +401,11 @@ class Daemon:
             if not self.lid_closed() and self.panel and not self.panel_on():
                 # Something else blanked the panel (e.g. setterm); a key press wakes it the same way
                 log("Panel is off, turning it back on")
-                self.console("--blank", "poke")
+                self.unblank()
                 self.applied = None
                 self.apply(fade=False)
 
-    def on_brightness_key(self, code, path):
+    def on_screen_key(self, code, path):
         t = now()
         last = self.last_key.get(code)
         # One key press can arrive from both the keyboard and the ACPI Video Bus; count it once
@@ -366,12 +414,12 @@ class Daemon:
         self.last_key[code] = (t, path)
         if self.paused:
             return
-        if self.state != "on" and self.target() > 0:
-            self.mark_activity(t)  # first press on a screen dimmed or turned off by idle just brings it back
+        if self.asleep():
+            self.mark_activity(t)  # the first press on a screen dimmed or turned off by idle just brings it back
             self.apply(fade=False)
             return
-        cur = round(self.target())  # round first so repeated steps don't accumulate conversion error
-        new = max(0.0, cur - self.step) if code == KEY_BRIGHTNESSDOWN else min(100.0, cur + self.step)
+        cur = round(self.screen_target())  # round first so repeated steps don't accumulate conversion error
+        new = step_level(cur, self.step, code == KEY_BRIGHTNESSUP)
         if new == cur:
             return
         log(f"Brightness key -> {new:.0f}%")
@@ -381,9 +429,9 @@ class Daemon:
         self.mark_activity()
         if self.paused or not self.kbd:
             return
-        if self.state == "on" or self.target() <= 0 or not self.kbd_auto_off:
-            cur = round(self.kbd_level)
-            new = min(100.0, cur + self.kbd_step) if code == KEY_KBDILLUMUP else max(0.0, cur - self.kbd_step)
+        # with auto-off, the first press on a screen dimmed or turned off by idle only wakes the machine
+        if not self.asleep() or not self.kbd_auto_off:
+            new = step_level(round(self.kbd_level), self.kbd_step, code == KEY_KBDILLUMUP)
             self.set_kbd_level(new)
             log(f"Keyboard backlight key -> {new:.0f}%")
         self.apply(fade=False)
@@ -403,7 +451,7 @@ class Daemon:
             _, _, typ, code, value = EVENT.unpack_from(data, i)
             if typ == EV_KEY and code in (KEY_BRIGHTNESSDOWN, KEY_BRIGHTNESSUP):
                 if value in (1, 2):
-                    self.on_brightness_key(code, path)
+                    self.on_screen_key(code, path)
             elif typ == EV_KEY and code in (KEY_KBDILLUMDOWN, KEY_KBDILLUMUP):
                 if value in (1, 2):
                     self.on_kbd_key(code)
@@ -438,27 +486,29 @@ class Daemon:
             os.close(fd)
             log(f"Stopped watching {path}")
 
+    # Periodic work
+
     def update_gui(self):
         self.gui = active = self.gui_active()
         if active and not self.paused:
             log(f"{self.dm} is running, pausing (leaving the screen to GNOME)")
             if self.state == "off":
-                self.console("--blank", "poke")
+                self.unblank()
             if self.state != "on":
                 # hand the desktop a visible screen even at level 0; the remembered level is unchanged
-                self.set_brightness(max(self.target(), self.step), fade=False)
+                self.write_screen(max(self.screen_target(), self.step), fade=False)
             self.state = "on"
-            self.sync_kbd()
+            self.update_kbd(force=True)
             self.paused = True
         elif not active and self.paused:
             log(f"{self.dm} stopped, resuming")
             self.paused, self.applied = False, None
             self.mark_activity()
-            hw = self.read_kbd() if self.kbd else None
+            hw = self.read_kbd_pct()
             if hw is not None and round(hw) != round(self.kbd_level):
                 self.set_kbd_level(round(hw))  # keep whatever the desktop left the keyboard backlight at
             self.apply(fade=False)
-            self.sync_kbd()
+            self.update_kbd(force=True)
 
     def check_external(self, t):
         """Handle someone else touching the panel or the system having just woken up, keeping the daemon state in line with reality."""
@@ -469,25 +519,29 @@ class Daemon:
             self.sleep_offset = offset
             self.mark_activity(t)
             self.state, self.applied = "on", None
-            self.sync_kbd()
+            self.update_kbd(force=True)
             self.apply(fade=False)  # at level 0 this turns the panel straight back off
             return
         self.sleep_offset = offset
         if self.paused or self.state != "off" or not self.panel or t - self.t_enforce < 2:
             return
         self.t_enforce = t
-        if self.panel_on():
-            if self.target() <= 0:
-                log("Panel turned on while the brightness is 0, turning it off again", every=60)
-                self.console("--blank", "force")
-            elif self.lid_off and self.lid_closed():
-                log("Panel turned on while the lid is closed, turning it off again", every=60)
-                self.console("--blank", "force")
-            else:
-                # Something else turned the panel on (e.g. setterm); count it as activity
-                log("Panel turned on externally, counting it as activity")
-                self.mark_activity(t)
-                self.applied = None
+        if not self.panel_on():
+            return
+        if self.screen_target() <= 0:
+            reason = "the brightness is 0"
+        elif self.lid_forces_off():
+            reason = "the lid is closed"
+        else:
+            reason = None
+        if reason:
+            log(f"Panel turned on while {reason}, turning it off again", every=60)
+            self.blank()
+        else:
+            # Something else turned the panel on (e.g. setterm); count it as activity
+            log("Panel turned on externally, counting it as activity")
+            self.mark_activity(t)
+            self.applied = None
 
     def tick(self):
         t = now()
@@ -506,6 +560,8 @@ class Daemon:
         if t - self.t_state >= 1:
             self.t_state = t
             self.write_state()
+
+    # Control socket (glow screen/keyboard)
 
     def open_control(self):
         path = self.cfg["CONTROL_SOCKET"]
@@ -553,12 +609,14 @@ class Daemon:
         if what == "screen":
             self.set_screen_level(level)
             log(f"Screen set -> {level:.0f}%")
-            return f"ok {level:g}"
-        if not self.kbd:
+        elif not self.kbd:
             return "error no keyboard backlight found"
-        self.set_kbd_level(level)
-        log(f"Keyboard backlight set -> {level:.0f}%")
+        else:
+            self.set_kbd_level(level)
+            log(f"Keyboard backlight set -> {level:.0f}%")
         return f"ok {level:g}"
+
+    # Main loop and exit
 
     def run(self):
         def stop(signum, frame):
@@ -566,17 +624,16 @@ class Daemon:
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, stop)
         log(f"Started: backlight {self.bl}, lid {self.lid or 'none'}, keyboard backlight {self.kbd or 'none'}")
-        self.console("--blank", "0")  # disable the kernel's own blank timer so the two don't fight
-        if self.target() <= 0:
-            self.console("--blank", "force")  # setting the timer can unblank the console; keep level 0 dark
+        self.set_blank_timer(0)  # disable the kernel's own blank timer so the two don't fight
         self.open_control()
         try:
             self.tick()
-            self.sync_kbd()  # the first tick settles the screen state; restore the remembered keyboard level to match
+            self.update_kbd(force=True)  # the first tick settles the screen state; restore the remembered keyboard level to match
             while True:
                 try:
-                    if now() - self.t_tick >= 0.5:
-                        self.t_tick = now()
+                    t = now()
+                    if t - self.t_tick >= 0.5:
+                        self.t_tick = t
                         self.tick()
                     watch = list(self.paths) + ([self.ctl] if self.ctl else [])
                     ready, _, _ = select.select(watch, [], [], 1.0)
@@ -594,14 +651,12 @@ class Daemon:
 
     def cleanup(self):
         log("Exiting: restoring the screen and the kernel blank timer")
-        if not self.paused and self.target() > 0:
-            self.console("--blank", "poke")  # unless the level is 0, turn the screen on so exiting during an idle blank doesn't leave it dark
-            self.set_brightness(self.target(), fade=False)
-        if not self.paused and self.kbd:
-            self.set_kbd(self.kbd_level)
-        self.console("--blank", str(min(60, math.ceil(float(self.cfg["FALLBACK_BLANK"]) / 60))))
-        if not self.paused and self.target() <= 0:
-            self.console("--blank", "force")  # setting the timer can unblank the console; leave level 0 dark
+        if not self.paused:
+            if self.screen_target() > 0:
+                self.unblank()  # so exiting during an idle blank doesn't leave the screen dark
+                self.write_screen(self.screen_target(), fade=False)
+            self.write_kbd(self.kbd_level)
+        self.set_blank_timer(min(60, math.ceil(float(self.cfg["FALLBACK_BLANK"]) / 60)))
         self.save_user()
         for path in (self.cfg["STATE_FILE"], self.cfg["CONTROL_SOCKET"]):
             try:
@@ -612,9 +667,9 @@ class Daemon:
 
 def probe(cfg):
     d = Daemon(cfg, dry_run=True)
-    print(f"Backlight: {d.bl} ({d.read_pct():.0f}%, max {d.max})")
+    print(f"Backlight: {d.bl} ({d.read_screen_pct():.0f}%, max {d.bl_max})")
     print(f"Lid: {d.lid or 'none'} ({'closed' if d.lid_closed() else 'open'})")
-    print(f"Keyboard backlight: {d.kbd or 'none'}" + (f" (currently {d.read_kbd():.0f}%)" if d.kbd else ""))
+    print(f"Keyboard backlight: {d.kbd or 'none'}" + (f" (currently {d.read_kbd_pct():.0f}%)" if d.kbd else ""))
     print(f"Panel: {d.panel or 'none'} ({'On' if d.panel_on() else 'Off'})")
     for p in d.fixed_inputs or scan_inputs():
         print(f"Input: {p} ({'readable' if os.access(p, os.R_OK) else 'no permission'})")

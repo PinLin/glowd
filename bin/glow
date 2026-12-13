@@ -40,33 +40,9 @@ setterm_tty() {
   setterm --term linux "$@" <"$TTY" >"$TTY"
 }
 
-panel_status() {
-  local dpms="n/a" bl="n/a"
-  [ -n "$EDP" ] && dpms=$(cat "$EDP/dpms")
-  [ -n "$BL" ] && bl="$(cat "$BL/brightness")/$(cat "$BL/max_brightness")"
-  echo "Panel DPMS: $dpms  Backlight: $bl  Auto blank: $(cat /sys/module/kernel/parameters/consoleblank) s"
-}
-
-cmd_screen() {
-  case "${1:-status}" in
-    status) panel_status; level_status screen ;;
-    *)      cmd_level screen "$1" ;;
-  esac
-}
-
-cmd_blank() {
-  need_root
-  if systemctl is-active --quiet glowd 2>/dev/null; then
-    echo "glowd is running and controls the blank timeout: edit OFF_AFTER in /etc/glowd.conf, then sudo systemctl restart glowd" >&2
-    exit 1
-  fi
-  local sec="${1:-}"
-  [[ "$sec" =~ ^[0-9]+$ ]] || { echo "Please give a number of seconds, e.g. glow blank 300" >&2; exit 1; }
-  # setterm --blank takes minutes (0-60): round seconds up and cap at 60
-  local min=$(( (10#$sec + 59) / 60 ))
-  (( min <= 60 )) || min=60
-  setterm_tty --blank "$min"
-  echo "Auto blank set to $(cat /sys/module/kernel/parameters/consoleblank) s (until reboot)"
+sysfs_pct() {
+  local max; max=$(cat "$1/max_brightness")
+  echo $(( ($(cat "$1/brightness") * 100 + max / 2) / max ))
 }
 
 daemon_up() {
@@ -78,15 +54,30 @@ state_field() {
     "$STATE" "$1" 2>/dev/null
 }
 
-sysfs_pct() {
-  local max; max=$(cat "$1/max_brightness")
-  echo $(( ($(cat "$1/brightness") * 100 + max / 2) / max ))
-}
-
 # $1 = screen | keyboard; sets NAME, DEV and FIELD (the state.json key)
 level_target() {
   if [ "$1" = screen ]; then NAME="Screen brightness"; DEV=$BL; FIELD=screen
   else NAME="Keyboard backlight"; DEV=$KBD; FIELD=keyboard; fi
+}
+
+panel_status() {
+  local dpms="n/a" bl="n/a"
+  [ -n "$EDP" ] && dpms=$(cat "$EDP/dpms")
+  [ -n "$BL" ] && bl="$(cat "$BL/brightness")/$(cat "$BL/max_brightness")"
+  echo "Panel DPMS: $dpms  Backlight: $bl  Auto blank: $(cat /sys/module/kernel/parameters/consoleblank) s"
+}
+
+daemon_status() {
+  if daemon_up; then
+    python3 - "$STATE" <<'PY' || echo "glowd: cannot parse state file"
+import json, sys
+s = json.load(open(sys.argv[1]))
+names = {"on": "on", "dim": "dimmed", "off": "off", "paused": "paused (GNOME in control)"}
+print(f'glowd: {names.get(s["state"], s["state"])}  idle {s["idle"]} s')
+PY
+  else
+    echo "glowd: $(systemctl is-active glowd 2>/dev/null || true)"
+  fi
 }
 
 level_status() {
@@ -94,7 +85,7 @@ level_status() {
   level_target "$1"
   [ -n "$DEV" ] || { echo "$NAME: n/a"; return; }
   if daemon_up && v=$(state_field "$FIELD") && [ -n "$v" ]; then
-    if [ "$1" = screen ] && [ "$(state_field state 2>/dev/null)" = off ]; then
+    if [ "$1" = screen ] && [ "$(state_field state)" = off ]; then
       echo "$NAME: $v% (screen is off)"
     else
       echo "$NAME: $v%"
@@ -104,10 +95,15 @@ level_status() {
   fi
 }
 
+# $1 = screen | keyboard, $2 = a level, or nothing to show the current one
 cmd_level() {
   local what=$1 arg=${2:-status} reply rc
   level_target "$what"
-  [ "$arg" = status ] && { level_status "$what"; return; }
+  if [ "$arg" = status ]; then
+    if [ "$what" = screen ]; then panel_status; fi
+    level_status "$what"
+    return
+  fi
   [ -n "$DEV" ] || { echo "$NAME: no device found" >&2; exit 1; }
   [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg <= 100 )) || { echo "$NAME: expected a number from 0 to 100" >&2; exit 1; }
   arg=$(( 10#$arg ))
@@ -131,6 +127,21 @@ cmd_level() {
   echo "$NAME: $(sysfs_pct "$DEV")% (set directly; glowd is not running, so it won't be remembered)"
 }
 
+cmd_blank() {
+  need_root
+  if systemctl is-active --quiet glowd 2>/dev/null; then
+    echo "glowd is running and controls the blank timeout: edit OFF_AFTER in /etc/glowd.conf, then sudo systemctl restart glowd" >&2
+    exit 1
+  fi
+  local sec="${1:-}"
+  [[ "$sec" =~ ^[0-9]+$ ]] || { echo "Please give a number of seconds, e.g. glow blank 300" >&2; exit 1; }
+  # setterm --blank takes minutes (0-60): round seconds up and cap at 60
+  local min=$(( (10#$sec + 59) / 60 ))
+  (( min <= 60 )) || min=60
+  setterm_tty --blank "$min"
+  echo "Auto blank set to $(cat /sys/module/kernel/parameters/consoleblank) s (until reboot)"
+}
+
 cmd_suspend() {
   need_root
   echo "Suspending now; ssh will drop. Wake it by opening the lid or pressing a key." >&2
@@ -145,19 +156,6 @@ cmd_nap() {
   echo "Suspending; will wake automatically in $min minutes (opening the lid wakes it sooner); ssh will drop." >&2
   sleep 2
   rtcwake -m mem -s $(( 10#$min * 60 ))
-}
-
-daemon_status() {
-  if daemon_up; then
-    python3 - "$STATE" <<'PY' || echo "glowd: cannot parse state file"
-import json, sys
-s = json.load(open(sys.argv[1]))
-names = {"on": "on", "dim": "dimmed", "off": "off", "paused": "paused (GNOME in control)"}
-print(f'glowd: {names.get(s["state"], s["state"])}  idle {s["idle"]} s')
-PY
-  else
-    echo "glowd: $(systemctl is-active glowd 2>/dev/null || true)"
-  fi
 }
 
 cmd_status() {
@@ -186,12 +184,12 @@ cmd_status() {
 }
 
 case "${1:-}" in
-  screen)  shift; cmd_screen "$@" ;;
-  blank)   shift; cmd_blank "$@" ;;
-  keyboard) shift; cmd_level keyboard "$@" ;;
-  suspend) cmd_suspend ;;
-  nap)     shift; cmd_nap "$@" ;;
-  status)  cmd_status ;;
+  screen)            shift; cmd_level screen "$@" ;;
+  keyboard)          shift; cmd_level keyboard "$@" ;;
+  blank)             shift; cmd_blank "$@" ;;
+  suspend)           cmd_suspend ;;
+  nap)               shift; cmd_nap "$@" ;;
+  status)            cmd_status ;;
   -h|--help|help|"") usage ;;
-  *)       usage; exit 1 ;;
+  *)                 usage; exit 1 ;;
 esac
