@@ -48,7 +48,7 @@ Safe to re-run; to update, pull and run it again.
 | Lid opened | Counts as activity and turns the screen on (unless the brightness is 0) |
 | Brightness keys (F1/F2) | `SCREEN_STEP`% per press (default 6%), all the way down to 0, where the panel is powered off. At 0 the screen stays dark (other keys don't light it) until F2 or `glow screen` raises the level |
 | Keyboard backlight keys (F5/F6) | `KEYBOARD_STEP`% per press (default 6%), down to 0 (off) |
-| Screen turns off / back on | The keyboard backlight turns off / comes back at its remembered level |
+| Idle for `OFF_AFTER` seconds, or lid closed | The keyboard backlight turns off too, and comes back at its level on the next input. Otherwise the keyboard backlight is independent of the screen: setting the screen to 0 leaves it alone |
 | Panel turned on by something else while the lid is closed | Turned off again within 2 seconds |
 | Panel turned on by something else with the lid open | Counts as activity |
 | Resume from suspend | Counts as activity; brightness is reapplied |
@@ -71,7 +71,7 @@ Every setting in the file is documented there. The most useful ones:
 
 - `DIM_AFTER`, `OFF_AFTER`: set to 0 to never dim or never turn off
 - `SCREEN_STEP`, `KEYBOARD_STEP`: how much each key press changes the screen or keyboard level
-- `KEYBOARD_FOLLOW_SCREEN=0`: keep the keyboard backlight at its remembered level while the screen is off
+- `KEYBOARD_AUTO_OFF=0`: never turn the keyboard backlight off for inactivity or a closed lid
 
 ## Manual commands
 

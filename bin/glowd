@@ -13,7 +13,7 @@ DEFAULTS = {
     "SCREEN_STEP": "6",
     "DM": "gdm", "SCREEN_BACKLIGHT": "auto", "LID": "auto", "PANEL": "auto",
     "TTY": "/dev/tty1", "INPUTS": "auto", "FALLBACK_BLANK": "300",
-    "KEYBOARD_BACKLIGHT": "auto", "KEYBOARD_FOLLOW_SCREEN": "1", "KEYBOARD_STEP": "6",
+    "KEYBOARD_BACKLIGHT": "auto", "KEYBOARD_AUTO_OFF": "1", "KEYBOARD_STEP": "6",
     "STATE_FILE": "/run/glowd/state.json", "SAVE_FILE": "/var/lib/glowd/user.json",
     "CONTROL_SOCKET": "/run/glowd/control",
 }
@@ -123,7 +123,8 @@ class Daemon:
         self.lid = auto("LID", ["/proc/acpi/button/lid/*/state"])
         self.panel = auto("PANEL", ["/sys/class/drm/card*-eDP-*/dpms", "/sys/class/drm/card*-LVDS-*/dpms"])
         self.kbd = auto("KEYBOARD_BACKLIGHT", ["/sys/class/leds/*kbd_backlight"])
-        self.kbd_follow, self.kbd_step = cfg["KEYBOARD_FOLLOW_SCREEN"] == "1", num("KEYBOARD_STEP")
+        self.kbd_auto_off, self.kbd_step = cfg["KEYBOARD_AUTO_OFF"] == "1", num("KEYBOARD_STEP")
+        self.kbd_dark = None  # whether the keyboard backlight is currently held dark by idle/lid
         try:
             self.kbd_max = int(read(self.kbd + "/max_brightness")) if self.kbd else 0
         except (OSError, ValueError):
@@ -233,7 +234,7 @@ class Daemon:
         return True
 
     def set_brightness(self, pct, fade=True):
-        raw = max(0, min(self.max, round(pct * self.max / 100)))
+        raw = max(0, min(self.max, int(pct * self.max / 100 + 0.5)))
         if pct > 0:
             raw = max(1, raw)  # a dimmed low level must not round down to dark
         try:
@@ -255,14 +256,26 @@ class Daemon:
         if not self.kbd:
             return
         try:
-            write(self.kbd + "/brightness", max(0, min(self.kbd_max, round(pct * self.kbd_max / 100))))
+            write(self.kbd + "/brightness", max(0, min(self.kbd_max, int(pct * self.kbd_max / 100 + 0.5))))
         except OSError as e:
             log(f"Failed to write keyboard backlight: {e}", every=60)
 
+    def kbd_should_be_dark(self):
+        """Like macOS: the keyboard backlight goes dark when nobody is using the machine (idle long enough to turn the
+        screen off, or the lid closed), independent of the screen brightness the user chose."""
+        if not self.kbd_auto_off:
+            return False
+        idle = now() - self.last_activity
+        return (self.lid_off and self.lid_closed()) or (self.off_after > 0 and idle >= self.off_after)
+
     def sync_kbd(self):
-        """Keyboard backlight follows the remembered level, and is dark while the screen is off if KEYBOARD_FOLLOW_SCREEN is set."""
         if self.kbd and not self.paused:
-            self.set_kbd(0 if self.kbd_follow and self.state == "off" else self.kbd_level)
+            self.kbd_dark = self.kbd_should_be_dark()
+            self.set_kbd(0 if self.kbd_dark else self.kbd_level)
+
+    def update_kbd(self):
+        if self.kbd and not self.paused and self.kbd_dark != self.kbd_should_be_dark():
+            self.sync_kbd()
 
     def mark_activity(self, t=None):
         self.last_activity = now() if t is None else t
@@ -303,7 +316,7 @@ class Daemon:
         if want != self.state:
             log(f"{self.state} -> {want} (brightness {self.target():.0f}%)")
             self.state = want
-            self.sync_kbd()
+        self.update_kbd()
 
     def save_user(self):
         path = self.cfg["SAVE_FILE"]
@@ -368,7 +381,7 @@ class Daemon:
         self.mark_activity()
         if self.paused or not self.kbd:
             return
-        if self.state == "on" or not self.kbd_follow:
+        if self.state == "on" or self.target() <= 0 or not self.kbd_auto_off:
             cur = round(self.kbd_level)
             new = min(100.0, cur + self.kbd_step) if code == KEY_KBDILLUMUP else max(0.0, cur - self.kbd_step)
             self.set_kbd_level(new)
@@ -584,7 +597,7 @@ class Daemon:
         if not self.paused and self.target() > 0:
             self.console("--blank", "poke")  # unless the level is 0, turn the screen on so exiting during an idle blank doesn't leave it dark
             self.set_brightness(self.target(), fade=False)
-        if not self.paused and self.kbd and (self.target() > 0 or not self.kbd_follow):
+        if not self.paused and self.kbd:
             self.set_kbd(self.kbd_level)
         self.console("--blank", str(min(60, math.ceil(float(self.cfg["FALLBACK_BLANK"]) / 60))))
         if not self.paused and self.target() <= 0:
