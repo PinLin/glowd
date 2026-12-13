@@ -13,7 +13,7 @@ In text mode, nothing handles the brightness or keyboard backlight keys either.
 | Component | Purpose |
 |---|---|
 | `glowd` | Daemon, run as a systemd service. Dims and turns off the screen when idle, wakes it on input or when the lid opens, turns it off when the lid closes, and handles the brightness and keyboard backlight keys |
-| `glow` | Manual commands: screen on/off and brightness, keyboard backlight, status, suspend |
+| `glow` | Manual commands: screen brightness (0 = off), keyboard backlight, status, suspend |
 | GRUB `consoleblank=300` | Fallback. While glowd isn't running (early boot, stopped, crashed), the kernel blanks the console after 5 minutes of inactivity |
 
 `glowd` uses only the Python standard library and reads `/dev/input/event*` and sysfs directly; no extra packages are needed.
@@ -46,8 +46,8 @@ Safe to re-run; to update, pull and run it again.
 | Any key, trackpad or mouse input | Turns the screen back on at its previous brightness |
 | Lid closed | Turns the screen off immediately; while it is closed, keys on an external keyboard won't wake it |
 | Lid opened | Counts as activity and turns the screen on |
-| Brightness keys (F1/F2) | `SCREEN_STEP`% per press (default 6%), never below `SCREEN_MIN`% (default 3%) |
-| Keyboard backlight keys (F5/F6) | `KEYBOARD_STEP`% per press (default 6%), never below `KEYBOARD_MIN`% (default 0%) |
+| Brightness keys (F1/F2) | `SCREEN_STEP`% per press (default 6%) down to `SCREEN_MIN`% (default 3%); one more separate press of F1 turns the screen off (holding it stops at the minimum), and F2 or any other key brings it back at the last brightness. F1 does nothing while the screen is off |
+| Keyboard backlight keys (F5/F6) | `KEYBOARD_STEP`% per press (default 6%), down to 0 (off) |
 | Screen turns off / back on | The keyboard backlight turns off / comes back at its remembered level |
 | Panel turned on by something else while the lid is closed | Turned off again within 2 seconds |
 | Panel turned on by something else with the lid open | Counts as activity |
@@ -70,8 +70,8 @@ sudo systemctl restart glowd
 Every setting in the file is documented there. The most useful ones:
 
 - `DIM_AFTER`, `OFF_AFTER`: set to 0 to never dim or never turn off
-- `SCREEN_STEP`, `KEYBOARD_STEP`: how much each key press or `up`/`down` changes the screen or keyboard level
-- `SCREEN_MIN`: set to 0 to let the screen reach the hardware minimum (check by eye whether 0 turns the backlight off completely on your machine)
+- `SCREEN_STEP`, `KEYBOARD_STEP`: how much each key press changes the screen or keyboard level
+- `SCREEN_MIN`: the dimmest level the screen stays lit at (1-100); below it the screen turns off
 - `KEYBOARD_FOLLOW_SCREEN=0`: keep the keyboard backlight at its remembered level while the screen is off
 
 ## Manual commands
@@ -79,25 +79,22 @@ Every setting in the file is documented there. The most useful ones:
 ```bash
 glow status                  # panel, glowd state, brightness, keyboard backlight, lid, temperatures, fans
 glow screen                  # screen state and brightness
-sudo glow screen 70          # screen brightness to 70%; also up or down
-sudo glow screen off         # turn the screen off now (ssh is unaffected; any key wakes it while glowd is running)
-sudo glow screen on          # turn it on
-sudo glow keyboard 30        # keyboard backlight to 30%; also up, down, on (the last level) or off
+sudo glow screen 70          # screen brightness to 70%
+sudo glow screen 0           # turn the screen off now; any key brings it back at the last brightness (while glowd runs)
+sudo glow keyboard 30        # keyboard backlight to 30%; 0 turns it off
 sudo glow suspend            # suspend (S3); wake it by opening the lid or pressing a key
 sudo glow nap 30             # suspend and wake automatically after 30 minutes
 sudo glowd --probe           # list the hardware glowd detects
 journalctl -u glowd -f       # follow glowd's state changes
 ```
 
-The screen and the keyboard backlight work the same way. The keys and `glow screen <level>`/`glow keyboard <level>` all change a level that glowd remembers across reboots; glowd applies it whenever the screen is on. Run without a value, `glow screen` and `glow keyboard` just show the current state, which doesn't need root; neither does `glow status`.
+Both commands take only a number from 0 to 100, and glowd remembers the level across reboots, the same as with the keys. 0 means off: for the keyboard it stays off until you set another level; for the screen it lasts until the next key press, trackpad touch or lid opening, which brings the screen back at the last brightness. Run without a value, `glow screen` and `glow keyboard` just show the current state, which doesn't need root; neither does `glow status`.
 
-The one difference is `off`: `glow screen off` turns the screen off for now (any input brings it back at the remembered brightness), while `glow keyboard off` sets the keyboard level to 0 until you change it.
-
-If glowd isn't running, a number given to `glow screen` or `glow keyboard` (or `on`/`off` for the keyboard) is written to the hardware directly, with a note that it won't be remembered.
+If glowd isn't running, the number is applied to the hardware directly, with a note that it won't be remembered; in that case a screen turned off with 0 doesn't come back on a key press, only with `glow screen <1-100>`.
 
 `glow blank <seconds>` only works while glowd isn't running; while it is, change `OFF_AFTER` in the configuration file instead.
 
-After `screen off`, `status` shows `DPMS: Off`. The backlight value in sysfs may not change; that is just the ACPI layer not updating, and the panel is in fact powered down.
+After `glow screen 0`, `status` shows `DPMS: Off`. The backlight value in sysfs may not change; that is just the ACPI layer not updating, and the panel is in fact powered down.
 
 Suspending drops ssh and any VPN connections. The machine wakes only when you open the lid or press a key, or when the RTC alarm set by `nap` fires.
 
@@ -107,7 +104,7 @@ Suspending drops ssh and any VPN connections. The machine wakes only when you op
 python3 tests/simulate.py
 ```
 
-Runs glowd against fake sysfs files with a FIFO standing in for the input devices; it needs no root and never touches the real screen. It covers dimming, turning off, waking on input, the brightness and keyboard backlight keys and their lower limits, `glow screen`/`glow keyboard` through the control socket, saving and restoring both levels across restarts, the lid, panels turned off or on by something else, stepping aside for GNOME, SIGTERM cleanup, and error handling.
+Runs glowd against fake sysfs files with a FIFO standing in for the input devices; it needs no root and never touches the real screen. It covers dimming, turning off, waking on input, the brightness and keyboard backlight keys and their lower limits, `glow screen`/`glow keyboard` through the control socket, level 0 turning the screen off, saving and restoring both levels across restarts, the lid, panels turned off or on by something else, stepping aside for GNOME, SIGTERM cleanup, and error handling.
 
 ## Uninstall
 
@@ -124,4 +121,4 @@ Disables and removes the daemon, its configuration, the saved brightness and key
 - `setterm --blank force|poke` uses the TIOCLINUX ioctl, which acts on **stdin**. Run directly from ssh or tmux it fails with `terminal tmux-256color does not support --blank`, and even with `--term linux` and only stdout redirected to tty1 it returns `Inappropriate ioctl for device`. Both stdin and stdout have to point at `/dev/tty1`. (This was found by testing; the setterm man page only says vaguely that some options act on stdin.)
 - After a `force` blank the kernel won't unblank on a key press, so glowd issues `poke` when it sees input. While running, glowd sets the kernel's own blank timer to 0 so the two don't fight, and restores it on exit.
 - When fbcon blanks, i915 also puts the eDP output into DPMS Off and powers the panel down, so the power saving is the same as turning the screen off.
-- `glow screen <level>`/`glow keyboard` talk to glowd through a Unix socket at `/run/glowd/control` (mode 0600, so only root can change settings) via `glowd --ctl`. glowd owns both levels; writing the backlight directly while it runs would be undone the next time it dims or wakes the screen. The exception is GNOME: when glowd takes over again after the desktop stops, it keeps the keyboard backlight level the desktop left.
+- `glow screen`/`glow keyboard` talk to glowd through a Unix socket at `/run/glowd/control` (mode 0600, so only root can change settings) via `glowd --ctl`. glowd owns both levels; writing the backlight directly while it runs would be undone the next time it dims or wakes the screen. The exception is GNOME: when glowd takes over again after the desktop stops, it keeps the keyboard backlight level the desktop left.

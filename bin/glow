@@ -16,15 +16,13 @@ usage() {
   cat <<USAGE
 Usage: glow <command> [args]
 
-  screen [<0-100>|up|down|off|on]
-                            show the screen, set its brightness (glowd remembers it),
-                            or turn it off/on now (any key wakes it while glowd is running)
+  screen [<0-100>]          show the screen, or set its brightness (glowd remembers it);
+                            0 turns it off until the next key press, which brings back
+                            the last brightness (key presses only wake it while glowd runs)
   blank <seconds>           while glowd is not running, idle time before the console turns the screen off
                             (0 = never, max 3600); rounded up to whole minutes,
                             lasts until reboot
-  keyboard [<0-100>|up|down|on|off]
-                            show or set the keyboard backlight (glowd remembers it;
-                            on = the last level that wasn't off)
+  keyboard [<0-100>]        show or set the keyboard backlight (glowd remembers it; 0 = off)
   suspend                   suspend now (S3); wake it by opening the lid or pressing a key; ssh drops
   nap <minutes>             suspend and wake automatically after the given number of minutes (rtcwake)
   status                    show panel, glowd, brightness, keyboard backlight, lid, temperatures, fans
@@ -53,8 +51,6 @@ panel_status() {
 
 cmd_screen() {
   case "${1:-status}" in
-    off)    need_root; setterm_tty --blank force; sleep 1; panel_status ;;
-    on)     need_root; setterm_tty --blank poke;  sleep 1; panel_status ;;
     status) panel_status; level_status screen ;;
     *)      cmd_level screen "$1" ;;
   esac
@@ -100,37 +96,40 @@ level_status() {
   level_target "$1"
   [ -n "$DEV" ] || { echo "$NAME: n/a"; return; }
   if daemon_up && v=$(state_field "$FIELD") && [ -n "$v" ]; then
-    echo "$NAME: $v%"
+    if [ "$1" = screen ] && [ "$(state_field state 2>/dev/null)" = off ]; then
+      echo "$NAME: $v% (screen is off)"
+    else
+      echo "$NAME: $v%"
+    fi
   else
     echo "$NAME: $(sysfs_pct "$DEV")% (glowd not running)"
   fi
 }
 
 cmd_level() {
-  local what=$1 arg=${2:-status} reply rc pct
+  local what=$1 arg=${2:-status} reply rc
   level_target "$what"
   [ "$arg" = status ] && { level_status "$what"; return; }
   [ -n "$DEV" ] || { echo "$NAME: no device found" >&2; exit 1; }
-  case "$arg" in
-    up|down) ;;
-    on|off) [ "$what" = keyboard ] || { usage; exit 1; } ;;
-    *) [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg <= 100 )) || { usage; exit 1; }; arg=$(( 10#$arg )) ;;
-  esac
+  [[ "$arg" =~ ^[0-9]+$ ]] && (( 10#$arg <= 100 )) || { echo "$NAME: expected a number from 0 to 100" >&2; exit 1; }
+  arg=$(( 10#$arg ))
   need_root
   reply=$("$GLOWD" --ctl "$what" "$arg") && rc=0 || rc=$?
   if [ "$rc" -eq 0 ]; then
-    echo "$NAME: $reply%"
+    if [ "$what" = screen ] && [ "$reply" = 0 ]; then echo "$NAME: off"; else echo "$NAME: $reply%"; fi
     return
   fi
   [ "$rc" -eq 3 ] || exit 1
-  # glowd isn't running: write the hardware directly, which glowd won't remember
-  case "$arg" in
-    up|down) echo "glowd is not running; give a number (0-100) instead" >&2; exit 1 ;;
-    on) pct=50 ;;
-    off) pct=0 ;;
-    *) pct=$arg ;;
-  esac
-  echo $(( (pct * $(cat "$DEV/max_brightness") + 50) / 100 )) > "$DEV/brightness"
+  # glowd isn't running: act on the hardware directly, which glowd won't remember
+  if [ "$what" = screen ] && [ "$arg" -eq 0 ]; then
+    setterm_tty --blank force
+    echo "$NAME: off (set directly; glowd is not running, so a key press won't wake it: use glow screen <1-100>)"
+    return
+  fi
+  [ "$what" = screen ] && setterm_tty --blank poke
+  local raw=$(( (arg * $(cat "$DEV/max_brightness") + 50) / 100 ))
+  (( raw > 0 || arg == 0 )) || raw=1  # a small nonzero level must not round down to dark
+  echo "$raw" > "$DEV/brightness"
   echo "$NAME: $(sysfs_pct "$DEV")% (set directly; glowd is not running, so it won't be remembered)"
 }
 
