@@ -1,6 +1,6 @@
 # glowd
 
-Makes an old MacBook that runs Debian as a text-mode server treat its screen the way a laptop should: dim when idle, then turn off; wake on any key; turn off when the lid closes; working brightness and keyboard backlight keys. If a GNOME desktop is running, glowd steps aside and lets it manage the screen.
+Makes an old MacBook that runs Debian as a text-mode server treat its screen the way a laptop should: dim when idle, then turn off; wake on any key (unless the brightness is set to 0); turn off when the lid closes; working brightness and keyboard backlight keys. If a GNOME desktop is running, glowd steps aside and lets it manage the screen.
 
 ## Background
 
@@ -43,18 +43,18 @@ Safe to re-run; to update, pull and run it again.
 |---|---|
 | Idle for `DIM_AFTER` seconds (default 120) | Fades to `DIM_PERCENT`% of the current brightness (default 30%) |
 | Idle for `OFF_AFTER` seconds (default 300) | Turns the screen off (the panel is powered down, not just blacked out) |
-| Any key, trackpad or mouse input | Turns the screen back on at its previous brightness |
+| Any key, trackpad or mouse input | Turns a screen turned off for inactivity back on at its brightness (not when the brightness is 0). If the screen is dimmed or off, the first brightness key press only wakes it |
 | Lid closed | Turns the screen off immediately; while it is closed, keys on an external keyboard won't wake it |
-| Lid opened | Counts as activity and turns the screen on |
-| Brightness keys (F1/F2) | `SCREEN_STEP`% per press (default 6%) down to `SCREEN_MIN`% (default 3%); one more separate press of F1 turns the screen off (holding it stops at the minimum), and F2 or any other key brings it back at the last brightness. F1 does nothing while the screen is off |
+| Lid opened | Counts as activity and turns the screen on (unless the brightness is 0) |
+| Brightness keys (F1/F2) | `SCREEN_STEP`% per press (default 6%), all the way down to 0, where the panel is powered off. At 0 the screen stays dark (other keys don't light it) until F2 or `glow screen` raises the level |
 | Keyboard backlight keys (F5/F6) | `KEYBOARD_STEP`% per press (default 6%), down to 0 (off) |
 | Screen turns off / back on | The keyboard backlight turns off / comes back at its remembered level |
 | Panel turned on by something else while the lid is closed | Turned off again within 2 seconds |
 | Panel turned on by something else with the lid open | Counts as activity |
 | Resume from suspend | Counts as activity; brightness is reapplied |
 | Invalid configuration | Logs which setting is wrong and does not restart; see `journalctl -u glowd` |
-| GNOME (gdm) running | glowd pauses entirely and leaves idle handling and the keys to GNOME; it resumes when gdm stops |
-| glowd stopped | Turns the screen on, restores brightness and hands blanking back to the kernel |
+| GNOME (gdm) running | glowd pauses entirely and leaves idle handling and the keys to GNOME (at brightness 0 it hands over a dim but visible screen); it resumes when gdm stops |
+| glowd stopped | Turns the screen on at its brightness (it stays dark at 0) and hands blanking back to the kernel |
 
 The key press that wakes the screen is still delivered to the console. At a login prompt, a letter key will show up in the username field; waking it with Shift or the trackpad avoids that.
 
@@ -71,7 +71,6 @@ Every setting in the file is documented there. The most useful ones:
 
 - `DIM_AFTER`, `OFF_AFTER`: set to 0 to never dim or never turn off
 - `SCREEN_STEP`, `KEYBOARD_STEP`: how much each key press changes the screen or keyboard level
-- `SCREEN_MIN`: the dimmest level the screen stays lit at (1-100); below it the screen turns off
 - `KEYBOARD_FOLLOW_SCREEN=0`: keep the keyboard backlight at its remembered level while the screen is off
 
 ## Manual commands
@@ -80,7 +79,7 @@ Every setting in the file is documented there. The most useful ones:
 glow status                  # panel, glowd state, brightness, keyboard backlight, lid, temperatures, fans
 glow screen                  # screen state and brightness
 sudo glow screen 70          # screen brightness to 70%
-sudo glow screen 0           # turn the screen off now; any key brings it back at the last brightness (while glowd runs)
+sudo glow screen 0           # no light at all (panel off) until you raise the level
 sudo glow keyboard 30        # keyboard backlight to 30%; 0 turns it off
 sudo glow suspend            # suspend (S3); wake it by opening the lid or pressing a key
 sudo glow nap 30             # suspend and wake automatically after 30 minutes
@@ -88,9 +87,9 @@ sudo glowd --probe           # list the hardware glowd detects
 journalctl -u glowd -f       # follow glowd's state changes
 ```
 
-Both commands take only a number from 0 to 100, and glowd remembers the level across reboots, the same as with the keys. 0 means off: for the keyboard it stays off until you set another level; for the screen it lasts until the next key press, trackpad touch or lid opening, which brings the screen back at the last brightness. Run without a value, `glow screen` and `glow keyboard` just show the current state, which doesn't need root; neither does `glow status`.
+Both commands take only a number from 0 to 100, and glowd remembers the level across reboots, the same as with the keys. 0 means no light at all, for both: the keyboard backlight is off, and the screen panel is powered off, until you set another level with the keys or the command. Idle turning off is separate: a screen turned off for inactivity comes back at its level on any input. Run without a value, `glow screen` and `glow keyboard` just show the current state, which doesn't need root; neither does `glow status`.
 
-If glowd isn't running, the number is applied to the hardware directly, with a note that it won't be remembered; in that case a screen turned off with 0 doesn't come back on a key press, only with `glow screen <1-100>`.
+If glowd isn't running, the number is applied to the hardware directly, with a note that it won't be remembered.
 
 `glow blank <seconds>` only works while glowd isn't running; while it is, change `OFF_AFTER` in the configuration file instead.
 
@@ -104,7 +103,7 @@ Suspending drops ssh and any VPN connections. The machine wakes only when you op
 python3 tests/simulate.py
 ```
 
-Runs glowd against fake sysfs files with a FIFO standing in for the input devices; it needs no root and never touches the real screen. It covers dimming, turning off, waking on input, the brightness and keyboard backlight keys and their lower limits, `glow screen`/`glow keyboard` through the control socket, level 0 turning the screen off, saving and restoring both levels across restarts, the lid, panels turned off or on by something else, stepping aside for GNOME, SIGTERM cleanup, and error handling.
+Runs glowd against fake sysfs files with a FIFO standing in for the input devices; it needs no root and never touches the real screen. It covers dimming, turning off, waking on input, the brightness and keyboard backlight keys (holding F1 down to 0), `glow screen`/`glow keyboard` through the control socket, level 0 keeping the screen dark, saving and restoring both levels across restarts, the lid, panels turned off or on by something else, stepping aside for GNOME, SIGTERM cleanup, and error handling.
 
 ## Uninstall
 

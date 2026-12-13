@@ -16,9 +16,7 @@ usage() {
   cat <<USAGE
 Usage: glow <command> [args]
 
-  screen [<0-100>]          show the screen, or set its brightness (glowd remembers it);
-                            0 turns it off until the next key press, which brings back
-                            the last brightness (key presses only wake it while glowd runs)
+  screen [<0-100>]          show or set the screen brightness (glowd remembers it; 0 = off)
   blank <seconds>           while glowd is not running, idle time before the console turns the screen off
                             (0 = never, max 3600); rounded up to whole minutes,
                             lasts until reboot
@@ -116,14 +114,14 @@ cmd_level() {
   need_root
   reply=$("$GLOWD" --ctl "$what" "$arg") && rc=0 || rc=$?
   if [ "$rc" -eq 0 ]; then
-    if [ "$what" = screen ] && [ "$reply" = 0 ]; then echo "$NAME: off"; else echo "$NAME: $reply%"; fi
+    echo "$NAME: $reply%"
     return
   fi
   [ "$rc" -eq 3 ] || exit 1
   # glowd isn't running: act on the hardware directly, which glowd won't remember
   if [ "$what" = screen ] && [ "$arg" -eq 0 ]; then
     setterm_tty --blank force
-    echo "$NAME: off (set directly; glowd is not running, so a key press won't wake it: use glow screen <1-100>)"
+    echo "$NAME: 0% (set directly; glowd is not running, so it won't be remembered)"
     return
   fi
   [ "$what" = screen ] && setterm_tty --blank poke

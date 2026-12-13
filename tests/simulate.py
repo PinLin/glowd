@@ -105,26 +105,27 @@ press(KEY_DOWN)
 wait("Brightness down once gives 56%", lambda: bright() == 56, 2)
 wait("The brightness is saved", lambda: saved()["screen"] == 56, 2)
 
-# 3. Stepping below the minimum turns the screen off
+# 3. Level 0 is no light at all, the same kind of level as any other
 wait("glow screen 8 sets 8%", lambda: ctl("screen", 8) == (0, "8") and bright() == 8, 3)
 press(KEY_DOWN)
-wait("Brightness down from 8% stops at SCREEN_MIN (3%)", lambda: bright() == 3 and state()["state"] == "on", 2)
-key(KEY_DOWN, 2); key(KEY_DOWN, 2); key(KEY_DOWN, 0)
-wait("Holding F1 (auto-repeat) stays at 3% instead of turning the screen off",
-     lambda: (time.sleep(1) or True) and state()["state"] == "on" and bright() == 3, 3)
-press(KEY_DOWN)
-wait("One more separate press turns the screen off", lambda: state()["state"] == "off", 2)
-key(KEY_A, 0)
-wait("Releasing another key (e.g. Fn) doesn't wake it", lambda: (time.sleep(1) or True) and state()["state"] == "off", 3)
-wait("...the key release doesn't wake it, and 3% stays remembered",
-     lambda: (time.sleep(1) or True) and state()["state"] == "off" and saved()["screen"] == 3, 3)
-press(KEY_DOWN)
-wait("Brightness down while the screen is off does nothing", lambda: (time.sleep(0.5) or True) and state()["state"] == "off", 2)
-press(KEY_UP)
-wait("Brightness up brings it back at 3%", lambda: state()["state"] == "on" and bright() == 3, 2)
-wait("glow screen 0 turns the screen off", lambda: ctl("screen", 0) == (0, "0") and state()["state"] == "off", 3)
+wait("Brightness down from 8% gives 2%", lambda: bright() == 2 and state()["state"] == "on", 2)
+press(KEY_UP); time.sleep(0.2)
+key(KEY_DOWN); key(KEY_DOWN, 2); key(KEY_DOWN, 0)
+wait("Holding F1 goes all the way to 0, which powers the panel off",
+     lambda: state()["state"] == "off" and r("dpms") == "Off" and saved()["screen"] == 0, 3)
 press(KEY_A)
-wait("Any key brings it back at the last brightness (3%)", lambda: state()["state"] == "on" and bright() == 3, 2)
+wait("Other keys don't light a screen at level 0", lambda: (time.sleep(1) or True) and state()["state"] == "off", 3)
+press(KEY_DOWN)
+wait("Brightness down at 0 stays at 0", lambda: (time.sleep(0.5) or True) and state()["state"] == "off" and saved()["screen"] == 0, 2)
+w("dpms", "On")
+wait("A panel turned on while the level is 0 is turned off again",
+     lambda: r("dpms") == "Off" and "while the brightness is 0" in logtext(), 4)
+press(KEY_UP)
+wait("Brightness up from 0 gives 6% and lights the screen", lambda: state()["state"] == "on" and bright() == 6, 2)
+wait("glow screen 0 does the same as F1 down to 0", lambda: ctl("screen", 0) == (0, "0") and state()["state"] == "off" and saved()["screen"] == 0, 3)
+press(KEY_A)
+wait("...and other keys don't light it either", lambda: (time.sleep(1) or True) and state()["state"] == "off", 3)
+wait("glow screen 40 lights it at 40%", lambda: ctl("screen", 40) == (0, "40") and state()["state"] == "on" and bright() == 40, 3)
 ctl("screen", 56)
 
 # 4. Lid
@@ -168,7 +169,7 @@ wait("Keyboard backlight down from 6% reaches 0 (off)", lambda: kbd() == 0 and s
 # 7. glow screen / glow keyboard go through the control socket and take only numbers
 wait("glow screen 70 sets and reports 70%", lambda: ctl("screen", 70) == (0, "70") and bright() == 70, 3)
 wait("The new brightness is saved", lambda: saved()["screen"] == 70, 2)
-wait("glow screen 2 is raised to SCREEN_MIN (3%)", lambda: ctl("screen", 2) == (0, "3") and bright() == 3, 3)
+wait("glow screen 2 sets 2%", lambda: ctl("screen", 2) == (0, "2") and bright() == 2, 3)
 ctl("screen", 70)
 wait("glow screen 101 is rejected", lambda: ctl("screen", 101)[0] == 1 and bright() == 70, 3)
 wait("glow screen up is rejected (numbers only)", lambda: ctl("screen", "up")[0] == 1, 3)
@@ -198,6 +199,12 @@ p = start()
 wait("Restores the saved 40% brightness after a restart", lambda: state()["screen"] == 40 and bright() == 40, 4)
 wait("Restores the saved 40% keyboard backlight after a restart", lambda: kbd() == 102, 4)
 p.send_signal(signal.SIGTERM); p.wait(3)
+w("user.json", json.dumps({"screen": 0, "keyboard": 40})); w("dpms", "On")
+p = start()
+wait("A saved level of 0 keeps the screen dark after a restart", lambda: state()["state"] == "off" and r("dpms") == "Off", 4)
+wait("...with the keyboard backlight off along with it", lambda: kbd() == 0, 2)
+p.send_signal(signal.SIGTERM); p.wait(3)
+wait("Exiting at level 0 leaves the screen dark", lambda: r("dpms") == "Off", 2)
 
 # 10. Step aside while GNOME is running: systemd-journald, which is always running, stands in for the DM
 w("bl/brightness", 50)
@@ -220,7 +227,7 @@ wait("With DIM_AFTER/OFF_AFTER = 0 the screen never dims", lambda: state()["stat
 p.send_signal(signal.SIGTERM); p.wait(3)
 
 # 12. A configuration error must exit with 78 (so systemd doesn't restart it endlessly)
-for bad, desc in ((dict(DIM_AFTER="abc"), "DIM_AFTER that isn't a number"), (dict(SCREEN_MIN=0), "SCREEN_MIN = 0"),
+for bad, desc in ((dict(DIM_AFTER="abc"), "DIM_AFTER that isn't a number"), (dict(SCREEN_STEP="nan"), "SCREEN_STEP = nan"),
                   (dict(SCREEN_STEP=0), "SCREEN_STEP = 0"), (dict(KEYBOARD_STEP=-1), "A negative KEYBOARD_STEP")):
     conf(**bad)
     p = start()
