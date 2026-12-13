@@ -48,7 +48,7 @@ Safe to re-run; to update, pull and run it again.
 | Lid opened | Counts as activity and turns the screen on (unless the brightness is 0) |
 | Brightness keys (F1/F2) | `SCREEN_STEP`% per press (default 6%), all the way down to 0, where the panel is powered off. At 0 the screen stays dark (other keys don't light it) until F2 or `glow screen` raises the level |
 | Keyboard backlight keys (F5/F6) | `KEYBOARD_STEP`% per press (default 6%), down to 0 (off) |
-| Idle for `KEYBOARD_OFF_AFTER` seconds (default 300), or lid closed | The keyboard backlight turns off, and comes back at its level on the next input; the first F5/F6 press only brings it back. Otherwise the keyboard backlight is independent of the screen: setting the screen to 0 leaves it alone |
+| Idle for `KEYBOARD_OFF_AFTER` seconds (default 10), or lid closed | The keyboard backlight turns off, and comes back at its level on the next input; the first F5/F6 press only brings it back. Otherwise the keyboard backlight is independent of the screen: setting the screen to 0 leaves it alone |
 | Panel turned on by something else while the lid is closed | Turned off again within 2 seconds |
 | Panel turned on by something else with the lid open | Counts as activity |
 | Resume from suspend | Counts as activity; brightness is reapplied |

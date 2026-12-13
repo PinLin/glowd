@@ -13,7 +13,7 @@ DEFAULTS = {
     "SCREEN_STEP": "6",
     "DM": "gdm", "SCREEN_BACKLIGHT": "auto", "LID": "auto", "PANEL": "auto",
     "TTY": "/dev/tty1", "INPUTS": "auto", "FALLBACK_BLANK": "300",
-    "KEYBOARD_BACKLIGHT": "auto", "KEYBOARD_OFF_AFTER": "300", "KEYBOARD_STEP": "6",
+    "KEYBOARD_BACKLIGHT": "auto", "KEYBOARD_OFF_AFTER": "10", "KEYBOARD_STEP": "6",
     "STATE_FILE": "/run/glowd/state.json", "SAVE_FILE": "/var/lib/glowd/user.json",
     "CONTROL_SOCKET": "/run/glowd/control",
 }
