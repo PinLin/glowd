@@ -90,8 +90,8 @@ def load_config(path):
             errors.append(f"{k} must not be negative")
     if not errors:
         for k in ("SCREEN_STEP", "KEYBOARD_STEP"):
-            if float(cfg[k]) <= 0:
-                errors.append(f"{k} must be greater than 0")
+            if not 0 < float(cfg[k]) <= 100:
+                errors.append(f"{k} must be greater than 0 and at most 100")
     if errors:
         print(f"{path}: invalid configuration: " + "; ".join(errors), file=sys.stderr, flush=True)
         sys.exit(EX_CONFIG)
@@ -161,7 +161,11 @@ class Daemon:
         if not self.bl:
             print("No backlight device found (/sys/class/backlight is empty)", file=sys.stderr)
             sys.exit(EX_CONFIG)
-        self.bl_max = int(read(self.bl + "/max_brightness"))
+        try:
+            self.bl_max = int(read(self.bl + "/max_brightness"))
+        except (OSError, ValueError) as e:
+            print(f"Cannot read {self.bl}/max_brightness: {e}", file=sys.stderr)
+            sys.exit(EX_CONFIG)
 
         self.fds, self.paths, self.failed = {}, {}, set()
         self.ctl = None

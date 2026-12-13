@@ -239,7 +239,8 @@ p.send_signal(signal.SIGTERM); p.wait(3)
 
 # 12. A configuration error must exit with 78 (so systemd doesn't restart it endlessly)
 for bad, desc in ((dict(DIM_AFTER="abc"), "DIM_AFTER that isn't a number"), (dict(SCREEN_STEP="nan"), "SCREEN_STEP = nan"),
-                  (dict(SCREEN_STEP=0), "SCREEN_STEP = 0"), (dict(KEYBOARD_STEP=-1), "A negative KEYBOARD_STEP")):
+                  (dict(SCREEN_STEP=0), "SCREEN_STEP = 0"), (dict(KEYBOARD_STEP=-1), "A negative KEYBOARD_STEP"),
+                  (dict(SCREEN_STEP=150), "SCREEN_STEP above 100")):
     conf(**bad)
     p = start()
     wait(f"{desc} exits with 78", lambda: p.poll() == 78, 3)

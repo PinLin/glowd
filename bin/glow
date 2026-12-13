@@ -3,7 +3,7 @@
 set -euo pipefail
 
 TTY=/dev/tty1
-EDP=$(compgen -G '/sys/class/drm/card*-eDP-1' | head -1 || true)
+EDP=$({ compgen -G '/sys/class/drm/card*-eDP-*'; compgen -G '/sys/class/drm/card*-LVDS-*'; } | head -1 || true)
 # same preference order as glowd, so both use the same device
 BL=$({ compgen -G '/sys/class/backlight/gmux_backlight'; compgen -G '/sys/class/backlight/intel_backlight';
       compgen -G '/sys/class/backlight/*'; } | head -1 || true)
