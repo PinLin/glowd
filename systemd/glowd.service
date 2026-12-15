@@ -6,6 +6,7 @@ StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/local/sbin/glowd
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
 # 78 = configuration error; restarting would not help

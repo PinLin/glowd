@@ -1,5 +1,5 @@
 #!/bin/bash
-# Small tool for manually controlling the screen, keyboard backlight and suspend on an old MacBook running Debian as a text-mode server. glowd handles the automatic part.
+# Small tool for manually setting the screen brightness, keyboard backlight and idle timeouts on an old MacBook running Debian as a text-mode server. glowd handles the automatic part.
 set -euo pipefail
 
 TTY=/dev/tty1
@@ -11,23 +11,23 @@ KBD=$(compgen -G '/sys/class/leds/*kbd_backlight' | head -1 || true)
 DM=gdm
 GLOWD=/usr/local/sbin/glowd
 STATE=/run/glowd/state.json
+CONF=/etc/glowd.conf
 
 usage() {
   cat <<USAGE
 Usage: glow <command> [args]
 
   screen [<0-100>]          show or set the screen brightness (glowd remembers it; 0 = off)
-  blank <seconds>           while glowd is not running, idle time before the console turns the screen off
-                            (0 = never, max 3600); rounded up to whole minutes,
-                            lasts until reboot
   keyboard [<0-100>]        show or set the keyboard backlight (glowd remembers it; 0 = off)
-  suspend                   suspend now (S3); wake it by opening the lid or pressing a key; ssh drops
-  nap <minutes>             suspend and wake automatically after the given number of minutes (rtcwake)
-  status                    show panel, glowd, brightness, keyboard backlight, lid, temperatures, fans
+  timeout [screen|keyboard <seconds>]
+                            show the idle timeouts, or set how long until the screen or the
+                            keyboard backlight turns off (0 = never); saved in /etc/glowd.conf
+  status                    show panel, glowd, brightness, keyboard backlight, timeouts, lid,
+                            temperatures, fans
 
 glowd handles idle dimming/blanking, the brightness keys and the keyboard backlight keys; it is configured in /etc/glowd.conf.
 
-status, and screen or keyboard without a value, do not need root; run the rest with sudo.
+status, and screen, keyboard or timeout without a value, do not need root; run the rest with sudo.
 USAGE
 }
 
@@ -64,7 +64,7 @@ panel_status() {
   local dpms="n/a" bl="n/a"
   [ -n "$EDP" ] && dpms=$(cat "$EDP/dpms")
   [ -n "$BL" ] && bl="$(cat "$BL/brightness")/$(cat "$BL/max_brightness")"
-  echo "Panel DPMS: $dpms  Backlight: $bl  Auto blank: $(cat /sys/module/kernel/parameters/consoleblank) s"
+  echo "Panel DPMS: $dpms  Backlight: $bl"
 }
 
 daemon_status() {
@@ -127,35 +127,40 @@ cmd_level() {
   echo "$NAME: $(sysfs_pct "$DEV")% (set directly; glowd is not running, so it won't be remembered)"
 }
 
-cmd_blank() {
+setting() {
+  "$GLOWD" -c "$CONF" --get "$1"
+}
+
+seconds() {
+  if [ "$1" = 0 ]; then echo never; else echo "after $1 s"; fi
+}
+
+timeout_status() {
+  echo "Screen dims $(seconds "$(setting SCREEN_DIM_AFTER)"), turns off $(seconds "$(setting SCREEN_OFF_AFTER)")"
+  echo "Keyboard backlight turns off $(seconds "$(setting KEYBOARD_OFF_AFTER)")"
+}
+
+cmd_timeout() {
+  local what=${1:-status} sec=${2:-} key
+  case "$what" in
+    status)   timeout_status; return ;;
+    screen)   key=SCREEN_OFF_AFTER ;;
+    keyboard) key=KEYBOARD_OFF_AFTER ;;
+    *)        echo "Timeout: expected screen or keyboard" >&2; exit 1 ;;
+  esac
+  [[ "$sec" =~ ^[0-9]+$ ]] || { echo "Timeout: expected a number of seconds (0 = never)" >&2; exit 1; }
   need_root
-  if systemctl is-active --quiet glowd 2>/dev/null; then
-    echo "glowd is running and controls the blank timeout: edit SCREEN_OFF_AFTER in /etc/glowd.conf, then sudo systemctl restart glowd" >&2
-    exit 1
+  sec=$(( 10#$sec ))
+  # the configuration file stays the single source of truth; glowd picks the change up on reload
+  if grep -q "^$key=" "$CONF" 2>/dev/null; then
+    sed -i "s/^$key=.*/$key=$sec/" "$CONF"
+  else
+    echo "$key=$sec" >> "$CONF"
   fi
-  local sec="${1:-}"
-  [[ "$sec" =~ ^[0-9]+$ ]] || { echo "Please give a number of seconds, e.g. glow blank 300" >&2; exit 1; }
-  # setterm --blank takes minutes (0-60): round seconds up and cap at 60
-  local min=$(( (10#$sec + 59) / 60 ))
-  (( min <= 60 )) || min=60
-  setterm_tty --blank "$min"
-  echo "Auto blank set to $(cat /sys/module/kernel/parameters/consoleblank) s (until reboot)"
-}
-
-cmd_suspend() {
-  need_root
-  echo "Suspending now; ssh will drop. Wake it by opening the lid or pressing a key." >&2
-  sleep 2
-  systemctl suspend
-}
-
-cmd_nap() {
-  need_root
-  local min="${1:-}"
-  [[ "$min" =~ ^[0-9]+$ ]] && (( 10#$min > 0 )) || { echo "Please give a number of minutes, e.g. glow nap 30" >&2; exit 1; }
-  echo "Suspending; will wake automatically in $min minutes (opening the lid wakes it sooner); ssh will drop." >&2
-  sleep 2
-  rtcwake -m mem -s $(( 10#$min * 60 ))
+  if systemctl is-active --quiet glowd; then
+    systemctl reload glowd
+  fi
+  timeout_status
 }
 
 cmd_status() {
@@ -163,6 +168,7 @@ cmd_status() {
   daemon_status
   level_status screen
   level_status keyboard
+  timeout_status
   local boot="Default boot target: $(systemctl get-default)"
   if systemctl cat "$DM" >/dev/null 2>&1; then
     boot="GNOME ($DM): $(systemctl is-active "$DM" 2>/dev/null || true)  $boot"
@@ -186,9 +192,7 @@ cmd_status() {
 case "${1:-}" in
   screen)            shift; cmd_level screen "$@" ;;
   keyboard)          shift; cmd_level keyboard "$@" ;;
-  blank)             shift; cmd_blank "$@" ;;
-  suspend)           cmd_suspend ;;
-  nap)               shift; cmd_nap "$@" ;;
+  timeout)           shift; cmd_timeout "$@" ;;
   status)            cmd_status ;;
   -h|--help|help|"") usage ;;
   *)                 usage; exit 1 ;;

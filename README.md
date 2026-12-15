@@ -13,7 +13,7 @@ In text mode, nothing handles the brightness or keyboard backlight keys either.
 | Component | Purpose |
 |---|---|
 | `glowd` | Daemon, run as a systemd service. Dims and turns off the screen when idle, wakes it on input or when the lid opens, turns it off when the lid closes, and handles the brightness and keyboard backlight keys |
-| `glow` | Manual commands: screen brightness (0 = off), keyboard backlight, status, suspend |
+| `glow` | Manual commands: screen brightness (0 = off), keyboard backlight, idle timeouts, status |
 | GRUB `consoleblank=300` | Fallback. While glowd isn't running (early boot, stopped, crashed), the kernel blanks the console after 5 minutes of inactivity |
 
 `glowd` uses only the Python standard library and reads `/dev/input/event*` and sysfs directly; no extra packages are needed.
@@ -60,12 +60,14 @@ The key press that wakes the screen is still delivered to the console. At a logi
 
 ## Configuration
 
-Edit `/etc/glowd.conf`, then restart the service:
+The idle timeouts can be set with `glow timeout` (see below). For everything else, edit `/etc/glowd.conf` and reload the service; the change applies right away, without restarting it:
 
 ```bash
 sudo nano /etc/glowd.conf
-sudo systemctl restart glowd
+sudo systemctl reload glowd
 ```
+
+Only the hardware paths at the bottom of the file need `sudo systemctl restart glowd`. If the file has an error, a reload logs it and keeps the current settings.
 
 Every setting in the file is documented there. The most useful ones:
 
@@ -76,13 +78,14 @@ Every setting in the file is documented there. The most useful ones:
 ## Manual commands
 
 ```bash
-glow status                  # panel, glowd state, brightness, keyboard backlight, lid, temperatures, fans
+glow status                  # panel, glowd state, brightness, keyboard backlight, timeouts, lid, temperatures, fans
 glow screen                  # screen state and brightness
 sudo glow screen 70          # screen brightness to 70%
 sudo glow screen 0           # no light at all (panel off) until you raise the level
 sudo glow keyboard 30        # keyboard backlight to 30%; 0 turns it off
-sudo glow suspend            # suspend (S3); wake it by opening the lid or pressing a key
-sudo glow nap 30             # suspend and wake automatically after 30 minutes
+glow timeout                 # idle timeouts
+sudo glow timeout screen 600 # turn the screen off after 10 minutes idle; 0 = never
+sudo glow timeout keyboard 0 # never turn the keyboard backlight off for inactivity
 sudo glowd --probe           # list the hardware glowd detects
 journalctl -u glowd -f       # follow glowd's state changes
 ```
@@ -91,11 +94,9 @@ Both commands take only a number from 0 to 100, and glowd remembers the level ac
 
 If glowd isn't running, the number is applied to the hardware directly, with a note that it won't be remembered.
 
-`glow blank <seconds>` only works while glowd isn't running; while it is, change `SCREEN_OFF_AFTER` in the configuration file instead.
+`glow timeout` writes `SCREEN_OFF_AFTER` or `KEYBOARD_OFF_AFTER` into `/etc/glowd.conf` and reloads glowd, so the new timeout applies immediately and survives reboots.
 
 After `glow screen 0`, `status` shows `DPMS: Off`. The backlight value in sysfs may not change; that is just the ACPI layer not updating, and the panel is in fact powered down.
-
-Suspending drops ssh and any VPN connections. The machine wakes only when you open the lid or press a key, or when the RTC alarm set by `nap` fires.
 
 ## Tests
 

@@ -67,6 +67,15 @@ def pct_to_raw(pct, top):
     return max(0, min(top, int(pct * top / 100 + 0.5)))
 
 
+# Settings that only take effect on a restart; a reload keeps the values glowd started with
+RESTART_ONLY = ["SCREEN_BACKLIGHT", "KEYBOARD_BACKLIGHT", "LID", "PANEL", "TTY", "INPUTS",
+                "STATE_FILE", "SAVE_FILE", "CONTROL_SOCKET"]
+
+
+class ConfigError(Exception):
+    pass
+
+
 def load_config(path):
     cfg = dict(DEFAULTS)
     try:
@@ -93,9 +102,16 @@ def load_config(path):
             if not 0 < float(cfg[k]) <= 100:
                 errors.append(f"{k} must be greater than 0 and at most 100")
     if errors:
-        print(f"{path}: invalid configuration: " + "; ".join(errors), file=sys.stderr, flush=True)
-        sys.exit(EX_CONFIG)
+        raise ConfigError(f"{path}: invalid configuration: " + "; ".join(errors))
     return cfg
+
+
+def load_config_or_exit(path):
+    try:
+        return load_config(path)
+    except ConfigError as e:
+        print(e, file=sys.stderr, flush=True)
+        sys.exit(EX_CONFIG)
 
 
 def load_saved(path):
@@ -138,15 +154,11 @@ def scan_inputs():
 
 
 class Daemon:
-    def __init__(self, cfg, dry_run=False):
-        num = lambda k: float(cfg[k])
+    def __init__(self, cfg, dry_run=False, config_path=None):
         auto = lambda k, pats: first(pats) if cfg[k] == "auto" else (None if cfg[k] == "none" else cfg[k])
-        self.cfg, self.dry = cfg, dry_run
-        self.dm, self.tty = cfg["DM"], cfg["TTY"]
-        self.dim_after, self.dim_pct, self.off_after = num("SCREEN_DIM_AFTER"), num("SCREEN_DIM_PERCENT"), num("SCREEN_OFF_AFTER")
-        self.lid_off = cfg["LID_CLOSED_OFF"] == "1"
-        self.step = num("SCREEN_STEP")
-        self.kbd_off_after, self.kbd_step = num("KEYBOARD_OFF_AFTER"), num("KEYBOARD_STEP")
+        self.dry, self.config_path, self.reload_pending = dry_run, config_path, False
+        self.use_settings(cfg)
+        self.tty = cfg["TTY"]
         self.fixed_inputs = None if cfg["INPUTS"] == "auto" else cfg["INPUTS"].split(",")
 
         self.bl = auto("SCREEN_BACKLIGHT", ["/sys/class/backlight/gmux_backlight",
@@ -182,6 +194,28 @@ class Daemon:
         # with no saved level, start from the hardware, but never dark: 0 has to be chosen explicitly
         self.screen_level = saved_level(saved, "screen", max(self.step, round(self.read_screen_pct())))
         self.kbd_level = saved_level(saved, "keyboard", self.read_kbd_pct() or 0)
+
+    def use_settings(self, cfg):
+        """The settings a reload can change; everything in RESTART_ONLY is read once in __init__."""
+        num = lambda k: float(cfg[k])
+        self.cfg, self.dm = cfg, cfg["DM"]
+        self.dim_after, self.dim_pct, self.off_after = num("SCREEN_DIM_AFTER"), num("SCREEN_DIM_PERCENT"), num("SCREEN_OFF_AFTER")
+        self.lid_off = cfg["LID_CLOSED_OFF"] == "1"
+        self.step = num("SCREEN_STEP")
+        self.kbd_off_after, self.kbd_step = num("KEYBOARD_OFF_AFTER"), num("KEYBOARD_STEP")
+
+    def reload(self):
+        try:
+            cfg = load_config(self.config_path)
+        except ConfigError as e:
+            log(f"Not reloading, keeping the current settings: {e}")
+            return
+        needs_restart = [k for k in RESTART_ONLY if cfg[k] != self.cfg[k]]
+        cfg.update({k: self.cfg[k] for k in RESTART_ONLY})
+        self.use_settings(cfg)
+        log("Reloaded configuration" + (f"; restart glowd to apply {', '.join(needs_restart)}" if needs_restart else ""))
+        self.applied = None
+        self.apply(fade=False)
 
     # Hardware readings
 
@@ -626,8 +660,13 @@ class Daemon:
     def run(self):
         def stop(signum, frame):
             raise SystemExit(0)
-        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+
+        def request_reload(signum, frame):
+            self.reload_pending = True  # handled in the main loop, not inside the signal handler
+
+        for s in (signal.SIGTERM, signal.SIGINT):
             signal.signal(s, stop)
+        signal.signal(signal.SIGHUP, request_reload)
         log(f"Started: backlight {self.bl}, lid {self.lid or 'none'}, keyboard backlight {self.kbd or 'none'}")
         self.set_blank_timer(0)  # disable the kernel's own blank timer so the two don't fight
         self.open_control()
@@ -636,6 +675,9 @@ class Daemon:
             self.update_kbd(force=True)  # the first tick settles the screen state; restore the remembered keyboard level to match
             while True:
                 try:
+                    if self.reload_pending:
+                        self.reload_pending = False
+                        self.reload()
                     t = now()
                     if t - self.t_tick >= 0.5:
                         self.t_tick = t
@@ -704,17 +746,23 @@ def main():
     ap.add_argument("-c", "--config", default="/etc/glowd.conf")
     ap.add_argument("--dry-run", action="store_true", help="do not call setterm, only log (for testing)")
     ap.add_argument("--probe", action="store_true", help="list detected hardware and exit")
+    ap.add_argument("--get", metavar="KEY", help="print a setting's effective value (including defaults) and exit")
     ap.add_argument("--ctl", nargs=2, metavar=("WHAT", "VALUE"),
                     help="ask the running glowd to set the screen or keyboard level to 0-100 (screen 0 = off)")
     args = ap.parse_args()
-    cfg = load_config(args.config)
+    cfg = load_config_or_exit(args.config)
+    if args.get:
+        if args.get not in cfg:
+            sys.exit(f"Unknown setting: {args.get}")
+        print(cfg[args.get])
+        return
     if args.ctl:
         control(cfg, args.ctl)
         return
     if args.probe:
         probe(cfg)
         return
-    Daemon(cfg, args.dry_run).run()
+    Daemon(cfg, args.dry_run, args.config).run()
 
 
 if __name__ == "__main__":

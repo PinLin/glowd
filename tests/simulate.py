@@ -258,6 +258,30 @@ w("lid", "state:      open")
 wait("...and comes back when the lid opens", lambda: kbd() == 117, 3)
 p.send_signal(signal.SIGTERM); p.wait(3)
 
+# 11c. Reloading (SIGHUP, which systemctl reload sends) applies new settings without a restart
+w("user.json", json.dumps({"screen": 50, "keyboard": 40}))
+conf(SCREEN_DIM_AFTER=0, SCREEN_OFF_AFTER=60, KEYBOARD_OFF_AFTER=0)
+p = start()
+wait("Screen is on with a 60 s timeout", lambda: state()["state"] == "on", 3)
+conf(SCREEN_DIM_AFTER=0, SCREEN_OFF_AFTER=2, KEYBOARD_OFF_AFTER=0)
+p.send_signal(signal.SIGHUP)
+wait("After a reload the new 2 s SCREEN_OFF_AFTER turns the screen off",
+     lambda: state()["state"] == "off" and "Reloaded configuration" in logtext(), 6)
+conf(SCREEN_DIM_AFTER=0, SCREEN_OFF_AFTER=2, KEYBOARD_OFF_AFTER=0, SCREEN_STEP="abc")
+p.send_signal(signal.SIGHUP)
+wait("A reload with an invalid file is logged and glowd keeps running",
+     lambda: "Not reloading" in logtext() and p.poll() is None, 4)
+p.send_signal(signal.SIGTERM); p.wait(3)
+
+
+def get(key):
+    return subprocess.run([sys.executable, DAEMON, "-c", W + "/conf", "--get", key], capture_output=True, text=True).stdout.strip()
+
+
+conf(KEYBOARD_OFF_AFTER=7)
+wait("glowd --get prints a value from the file", lambda: get("KEYBOARD_OFF_AFTER") == "7", 3)
+wait("glowd --get prints the default for a setting not in the file", lambda: get("SCREEN_DIM_PERCENT") == "30", 3)
+
 # 12. A configuration error must exit with 78 (so systemd doesn't restart it endlessly)
 for bad, desc in ((dict(SCREEN_DIM_AFTER="abc"), "SCREEN_DIM_AFTER that isn't a number"), (dict(SCREEN_STEP="nan"), "SCREEN_STEP = nan"),
                   (dict(SCREEN_STEP=0), "SCREEN_STEP = 0"), (dict(KEYBOARD_STEP=-1), "A negative KEYBOARD_STEP"),
